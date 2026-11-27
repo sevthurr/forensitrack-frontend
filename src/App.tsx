@@ -32,10 +32,10 @@ const router = createHashRouter([
       { path: 'evidence', Component: EvidenceList },
       { path: 'evidence/:id', Component: EvidenceDetail },
       { path: 'verify', Component: Verify },
+      { path: 'audit-logs', Component: AuditLogs },
       {
         Component: RequireAdmin,
         children: [
-          { path: 'audit-logs', Component: AuditLogs },
           { path: 'users', Component: UsersPage },
           { path: 'users/:id', Component: UserDetail },
         ],

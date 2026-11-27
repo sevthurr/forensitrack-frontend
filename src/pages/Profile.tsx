@@ -83,7 +83,7 @@ export default function Profile() {
   }
 
   return (
-    <div className="max-w-2xl mx-auto">
+    <>
       <PageHeader title="My Profile" description="Manage your personal details and account security." />
       <Tabs
         value={tab}
@@ -170,12 +170,14 @@ export default function Profile() {
                     </span>
                   ),
                 },
-                { label: 'Authenticator Method', value: 'Authenticator App (Google Authenticator / TOTP)' },
+                { label: 'Authenticator Method', value: 'Google Authenticator' },
               ]}
             />
-            <p className="text-xs text-mute leading-relaxed">
-              Multi-factor authentication is mandatory for all ForensiTrack accounts and cannot be disabled. If you lose access to your authenticator or replace your device, contact an Administrator to reset your MFA factor so you can enroll a new authenticator on your next sign-in.
-            </p>
+            {!isAdmin && (
+              <p className="text-xs text-mute leading-relaxed">
+                Multi-factor authentication is mandatory for all ForensiTrack accounts and cannot be disabled. If you lose access to your authenticator or replace your device, contact an Administrator to reset your MFA factor so you can enroll a new authenticator on your next sign-in.
+              </p>
+            )}
           </Card>
 
           <Card className="p-5 sm:p-6">
@@ -198,6 +200,6 @@ export default function Profile() {
           </Card>
         </div>
       )}
-    </div>
+    </>
   )
 }

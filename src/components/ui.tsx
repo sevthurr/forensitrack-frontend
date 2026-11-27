@@ -257,7 +257,7 @@ export function MetaCard({ items, cols = 2 }: { items: { label: string; value: R
 }
 export function Tabs({ tabs, value, onChange }: { tabs: { id: string; label: string; count?: number }[]; value: string; onChange: (v: string) => void }) {
   return (
-    <div className="flex gap-1 border-b border-line mb-5 overflow-x-auto">
+    <div className="flex flex-wrap gap-1 border-b border-line mb-5">
       {tabs.map((t) => (
         <button key={t.id} onClick={() => onChange(t.id)} className={cn('px-4 py-2.5 text-sm font-medium whitespace-nowrap border-b-2 -mb-px transition-colors', value === t.id ? 'border-gold text-gold' : 'border-transparent text-mute hover:text-ink')}>
           {t.label}
@@ -395,10 +395,8 @@ export function DataTable<T>({
                     onRowClick?.(r)
                   }}
                   className={cn(
-                    'border-b border-line/60 last:border-0 transition-colors',
-                    onRowClick
-                      ? 'cursor-pointer hover:bg-gold/[0.04] active:bg-gold/[0.08]'
-                      : 'hover:bg-white/[0.02]'
+                    'border-b border-line/60 last:border-0',
+                    onRowClick && 'transition-colors cursor-pointer hover:bg-gold/[0.04] active:bg-gold/[0.08]'
                   )}
                 >
                   {columns.map((c) => (
@@ -488,13 +486,28 @@ export function Drawer({ open, onClose, title, description, children, wide }: { 
   )
 }
 
-export function ConfirmDialog({ open, onClose, onConfirm, title, message, confirmLabel, danger }: { open: boolean; onClose: () => void; onConfirm: () => void; title: string; message: string; confirmLabel: string; danger?: boolean }) {
+export function ConfirmDialog({ open, onClose, onConfirm, title, message, confirmLabel, danger }: { open: boolean; onClose: () => void; onConfirm: () => void | Promise<void>; title: string; message: string; confirmLabel: string; danger?: boolean }) {
+  const [busy, setBusy] = useState(false)
+  const handleConfirm = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      await onConfirm()
+      onClose()
+    } catch {
+      // Keep dialog open and let caller display error feedback
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
-    <Modal open={open} onClose={onClose} title={title}>
+    <Modal open={open} onClose={busy ? () => {} : onClose} title={title}>
       <p className="text-sm text-mute">{message}</p>
       <ModalActions>
-        <Button onClick={onClose}>Cancel</Button>
-        <Button variant={danger ? 'danger' : 'primary'} onClick={() => { onConfirm(); onClose() }}>{confirmLabel}</Button>
+        <Button onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button variant={danger ? 'danger' : 'primary'} onClick={() => void handleConfirm()} disabled={busy}>
+          {busy ? 'Processing…' : confirmLabel}
+        </Button>
       </ModalActions>
     </Modal>
   )
@@ -519,23 +532,49 @@ export function ToastHost() {
 
 /* ---------- Custody timeline ---------- */
 export function CustodyTimeline({ records }: { records: CustodyRecord[] }) {
-  const { userName } = useApp()
+  const { userName, evidence } = useApp()
   if (records.length === 0) return <EmptyState title="No custody records" />
   return (
     <ol className="relative ml-2">
-      {records.map((r, i) => (
+      {records.map((r, i) => {
+        const isInitial = r.eventType === 'INITIAL_CUSTODY' || !r.fromId
+        const fromLabel = r.fromId ? (r.fromName || userName(r.fromId)) : ''
+        const toLabel = r.toName || userName(r.toId)
+        const evItem = evidence.find((e) => e.id === r.evidenceId)
+        const collectorLabel =
+          r.collectorName ||
+          (r.collectorId ? userName(r.collectorId) : null) ||
+          evItem?.collectorName ||
+          (evItem?.collectorId ? userName(evItem.collectorId) : null)
+        return (
         <li key={r.id} className="relative pl-7 pb-6 last:pb-0">
           {i < records.length - 1 && <span className="absolute left-[5px] top-3 bottom-0 w-px bg-line" />}
           <span className={cn('absolute left-0 top-1.5 h-[11px] w-[11px] rounded-full border-2', i === records.length - 1 ? 'border-gold bg-gold' : 'border-mute bg-panel')} />
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className="text-sm font-medium">{r.fromId ? `${userName(r.fromId)} → ${userName(r.toId)}` : `Collected by ${userName(r.toId)}`}</span>
-            <span className="font-mono text-xs text-mute">{fmtDT(r.at)}</span>
+            <span className="text-sm font-medium">
+              {isInitial
+                ? r.isLegacyFallback
+                  ? `Collected by ${toLabel}`
+                  : `Initial Custody: ${toLabel}`
+                : `${fromLabel} → ${toLabel}`}
+            </span>
+            <span className="font-mono text-xs text-mute">
+              {isInitial && !r.isLegacyFallback ? `Intake ${fmtDT(r.at)}` : fmtDT(r.at)}
+            </span>
+            {r.isLegacyFallback && <Badge tone="neutral">Legacy Metadata</Badge>}
             {i === records.length - 1 && <Badge tone="gold">Current</Badge>}
           </div>
+          {isInitial && !r.isLegacyFallback && (collectorLabel || r.collectedAt) && (
+            <p className="font-mono text-xs text-mute/80 mt-0.5">
+              {collectorLabel ? `Collected by ${collectorLabel}` : 'Collected'}
+              {r.collectedAt ? ` · ${fmtDT(r.collectedAt)}` : ''}
+            </p>
+          )}
           <p className="text-sm text-mute mt-0.5">{r.reason}</p>
           {r.remarks && <p className="text-xs text-mute/70 mt-0.5">{r.remarks}</p>}
         </li>
-      ))}
+        )
+      })}
     </ol>
   )
 }

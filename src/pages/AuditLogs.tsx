@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { FilterX, RefreshCw } from 'lucide-react'
+import { useSearchParams } from 'react-router'
+import { AlertTriangle, CheckCircle2, FilterX, Info, Loader2, RefreshCw, ShieldCheck } from 'lucide-react'
 import { useApp } from '../store/AppContext'
-import { Badge, Button, DataTable, Drawer, Field, FilterSelect, Input, MetaCard, Mono, PageHeader, SearchInput } from '../components/ui'
+import { Badge, Button, DataTable, Drawer, Field, FilterSelect, Input, MetaCard, Modal, Mono, PageHeader, SearchInput } from '../components/ui'
+import { api, type AuditVerificationResult } from '../services/api'
 import { fmtDT } from '../lib/utils'
 import type { AuditEntry } from '../lib/types'
 
@@ -34,6 +36,14 @@ const ACTION_LABELS: Record<string, string> = {
   EVIDENCE_DOWNLOADED: 'Evidence Downloaded',
   EVIDENCE_VERIFIED_STORED: 'Evidence Verified (Stored)',
   EVIDENCE_VERIFIED_UPLOAD: 'Evidence Verified (Upload)',
+  EVIDENCE_INTEGRITY_MISMATCH: 'Evidence Integrity Mismatch',
+  EVIDENCE_VERIFICATION_FAILED: 'Evidence Verification Failed',
+  EVIDENCE_ACCESS_FAILED: 'Evidence Access Failed',
+  EVIDENCE_FORENSIC_EXAMINATION_DOWNLOAD: 'Forensic Examination Download',
+  EVIDENCE_ARCHIVE_INITIALIZED: 'Protected Archive Initialized',
+  EVIDENCE_RECOVERED: 'Evidence Recovered',
+  EVIDENCE_RECOVERY_FAILED: 'Evidence Recovery Failed',
+  INITIAL_CUSTODY_RECORDED: 'Initial Custody Recorded',
   CUSTODY_TRANSFER: 'Custody Transferred',
   USER_INVITED: 'User Invited',
   INVITATION_RESENT: 'Invitation Resent',
@@ -41,6 +51,7 @@ const ACTION_LABELS: Record<string, string> = {
   USER_UPDATED: 'User Updated',
   USER_STATUS_CHANGED: 'User Status Changed',
   PROFILE_UPDATED: 'Profile Updated',
+  REPORT_GENERATED: 'Case Report Generated',
 }
 
 function getActionCategory(action: string, recordType?: string): string {
@@ -65,7 +76,12 @@ function formatAction(action: string): string {
 
 function formatDetailKey(key: string): string {
   const known: Record<string, string> = {
+    aal: 'Authentication Level',
     sha256_hash: 'SHA-256 Hash',
+    registered_sha256: 'Registered SHA-256',
+    calculated_sha256: 'Calculated SHA-256',
+    recovered_sha256: 'Recovered SHA-256',
+    altered_sha256: 'Altered SHA-256',
     case_id: 'Case ID',
     evidence_id: 'Evidence ID',
     investigator_id: 'Investigator ID',
@@ -80,21 +96,56 @@ function formatDetailKey(key: string): string {
     .join(' ')
 }
 
-function actionTone(action: string, recordType?: string): 'bad' | 'ok' | 'gold' | 'neutral' {
-  if (action.includes('MISMATCH')) return 'bad'
-  if (action.includes('VERIFIED')) return 'ok'
-  if (getActionCategory(action, recordType) === 'security') return 'gold'
-  return 'neutral'
-}
+const USER_ID_DETAIL_KEYS = new Set([
+  'from_custodian',
+  'to_custodian',
+  'collected_by',
+  'transferred_by',
+  'investigator_id',
+  'target_user_id',
+  'user_id',
+  'recovered_by',
+  'initial_custodian_id',
+  'collector_id',
+  'registered_by',
+])
 
 export default function AuditLogs() {
-  const { visibleAudit, refreshAudit, userName } = useApp()
-  const [q, setQ] = useState('')
+  const { visibleAudit, refreshAudit, isAdmin, userName, user, me } = useApp()
+  const [params] = useSearchParams()
+  const initialQuery = params.get('q') ?? ''
+  const [q, setQ] = useState(initialQuery)
   const [category, setCategory] = useState('')
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const [selected, setSelected] = useState<AuditEntry | null>(null)
+
+  // Administrator-only audit integrity verification state
+  const [verifyOpen, setVerifyOpen] = useState(false)
+  const [verifying, setVerifying] = useState(false)
+  const [verifyResult, setVerifyResult] = useState<AuditVerificationResult | null>(null)
+  const [verifyError, setVerifyError] = useState<string | null>(null)
+
+  const runVerification = async () => {
+    if (verifying) return
+    setVerifying(true)
+    setVerifyError(null)
+    try {
+      const res = await api.audit.verify()
+      setVerifyResult(res)
+    } catch (err: any) {
+      setVerifyResult(null)
+      setVerifyError(err?.detail || err?.message || 'Unable to verify audit log integrity.')
+    } finally {
+      setVerifying(false)
+    }
+  }
+
+  useEffect(() => {
+    const paramQ = params.get('q') ?? ''
+    if (paramQ) setQ(paramQ)
+  }, [params])
 
   useEffect(() => {
     void refreshAudit()
@@ -131,23 +182,41 @@ export default function AuditLogs() {
   return (
     <>
       <PageHeader
-        title="Audit Logs"
-        description="Read-only record of system activity. Entries cannot be edited or deleted."
+        title={isAdmin ? 'Audit Logs' : 'My Activity Logs'}
+        description={
+          isAdmin
+            ? 'Read-only record of system activity. Entries cannot be edited or deleted.'
+            : 'Read-only record of your account activity. Entries cannot be edited or deleted.'
+        }
         actions={
-          <Button size="sm" onClick={handleRefresh} disabled={refreshing}>
-            <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
-            Refresh
-          </Button>
+          isAdmin ? (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setVerifyOpen(true)
+                void runVerification()
+              }}
+              disabled={verifying}
+            >
+              <ShieldCheck size={14} />
+              Verify Integrity
+            </Button>
+          ) : undefined
         }
       />
-      <div className="flex flex-col gap-3 mb-4">
-        <div className="grid gap-3 md:grid-cols-[1fr_auto]">
-          <SearchInput value={q} onChange={setQ} placeholder="Search by user, action, or ID…" />
-          <FilterSelect label="All actions" value={category} onChange={setCategory} options={ACTION_CATEGORY_OPTIONS} />
+      <div className="flex flex-col xl:flex-row xl:items-end gap-3 mb-4">
+        <div className="flex-1 min-w-0">
+          <SearchInput
+            value={q}
+            onChange={setQ}
+            placeholder={isAdmin ? 'Search by user, action, or ID…' : 'Search by action or ID…'}
+          />
         </div>
-        <div className="flex flex-wrap items-end gap-3">
-          <Field label="From"><Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="w-44" /></Field>
-          <Field label="To"><Input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="w-44" /></Field>
+        <FilterSelect label="All actions" value={category} onChange={setCategory} options={ACTION_CATEGORY_OPTIONS} />
+        <div className="flex flex-wrap sm:flex-nowrap items-end gap-2.5">
+          <Field label="From"><Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="w-40" /></Field>
+          <Field label="To"><Input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="w-40" /></Field>
           <Button onClick={clear} disabled={!dirty}><FilterX size={15} />Clear filters</Button>
         </div>
       </div>
@@ -163,7 +232,7 @@ export default function AuditLogs() {
             key: 'a',
             header: 'Action',
             cell: (a) => (
-              <Badge tone={actionTone(a.action, a.recordType)}>
+              <Badge tone="neutral">
                 {formatAction(a.action)}
               </Badge>
             ),
@@ -191,7 +260,7 @@ export default function AuditLogs() {
                 {
                   label: 'Action',
                   value: (
-                    <Badge tone={actionTone(selected.action, selected.recordType)}>
+                    <Badge tone="neutral">
                       {formatAction(selected.action)}
                     </Badge>
                   ),
@@ -207,8 +276,36 @@ export default function AuditLogs() {
               {selected.rawDetails && Object.keys(selected.rawDetails).length > 0 ? (
                 <div className="rounded-lg border border-line bg-well/40 divide-y divide-line">
                   {Object.entries(selected.rawDetails).map(([key, val]) => {
+                    if (USER_ID_DETAIL_KEYS.has(key) && typeof val === 'string' && val.trim() !== '') {
+                      const uid = val.trim()
+                      const resolvedName =
+                        selected.resolvedUsers?.[uid] ||
+                        (me?.id === uid ? me.name : undefined) ||
+                        user(uid)?.name
+                      return (
+                        <div key={key} className="grid grid-cols-1 sm:grid-cols-[180px_1fr] gap-1 sm:gap-4 px-3.5 py-2.5 text-sm">
+                          <div className="text-xs font-medium text-mute">{formatDetailKey(key)}</div>
+                          <div className="space-y-0.5">
+                            <div className="text-ink">{resolvedName || 'Unavailable User'}</div>
+                            <div className="font-mono text-xs text-mute break-all">User ID: {uid}</div>
+                          </div>
+                        </div>
+                      )
+                    }
                     const display =
-                      val === null || val === undefined || val === ''
+                      key === 'aal' && typeof val === 'string'
+                        ? val.toLowerCase() === 'aal2'
+                          ? 'Multi-Factor Verified (AAL2)'
+                          : val.toLowerCase() === 'aal1'
+                          ? 'Password Only (AAL1)'
+                          : val
+                        : key === 'role' && typeof val === 'string'
+                        ? val.charAt(0).toUpperCase() + val.slice(1).toLowerCase()
+                        : key === 'is_match' && typeof val === 'boolean'
+                        ? val
+                          ? 'Match (true)'
+                          : 'Mismatch (false)'
+                        : val === null || val === undefined || val === ''
                         ? '—'
                         : typeof val === 'object'
                         ? JSON.stringify(val, null, 2)
@@ -236,6 +333,123 @@ export default function AuditLogs() {
           </div>
         )}
       </Drawer>
+
+      {isAdmin && (
+        <Modal
+          open={verifyOpen}
+          onClose={() => setVerifyOpen(false)}
+          title="Audit Log Integrity"
+        >
+          <div className="space-y-4">
+            {verifying && (
+              <div className="flex items-center gap-2.5 rounded-lg border border-line bg-well/40 px-4 py-3 text-sm text-ink">
+                <Loader2 size={16} className="animate-spin text-gold shrink-0" />
+                <span>Verifying audit log integrity…</span>
+              </div>
+            )}
+
+            {!verifying && verifyError && (
+              <div className="rounded-lg border border-bad/40 bg-bad/10 px-4 py-3 text-sm text-bad flex items-start gap-2.5">
+                <AlertTriangle size={17} className="shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">Unable to Verify Integrity</div>
+                  <p className="text-xs mt-1 text-bad/90">{verifyError}</p>
+                </div>
+              </div>
+            )}
+
+            {!verifying && verifyResult && (
+              <>
+                {verifyResult.status === 'valid' && (
+                  <div className="rounded-lg border border-ok/40 bg-ok/10 px-4 py-3 flex items-start gap-2.5">
+                    <CheckCircle2 size={17} className="text-ok shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-ok">Integrity Verified</div>
+                      <p className="text-xs text-ink/80 mt-0.5">
+                        All protected audit records passed integrity verification.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {verifyResult.status === 'tampered' && (
+                  <div className="rounded-lg border border-bad/40 bg-bad/10 px-4 py-3 flex items-start gap-2.5">
+                    <AlertTriangle size={17} className="text-bad shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-bad">Integrity Check Failed</div>
+                      <p className="text-xs text-ink/85 mt-1">
+                        {verifyResult.first_failure?.detail || 'An unexpected change or missing record was detected in the audit log.'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {verifyResult.status === 'uninitialized' && (
+                  <div className="rounded-lg border border-gold/40 bg-gold/10 px-4 py-3 flex items-start gap-2.5">
+                    <Info size={17} className="text-gold shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-gold">No Protected Audit Records Yet</div>
+                      <p className="text-xs text-ink/80 mt-0.5">
+                        New audit events will be protected automatically as activity is recorded.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {verifyResult.status === 'verification_error' && (
+                  <div className="rounded-lg border border-bad/40 bg-bad/10 px-4 py-3 flex items-start gap-2.5">
+                    <AlertTriangle size={17} className="text-bad shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-bad">Unable to Verify Integrity</div>
+                      <p className="text-xs text-ink/85 mt-1">
+                        {verifyResult.first_failure?.detail || 'The system could not complete audit log verification.'}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-lg border border-line bg-well/40 divide-y divide-line text-sm">
+                  <div className="flex items-center justify-between gap-4 px-4 py-3">
+                    <span className="text-xs font-medium text-mute">Protected Audit Records</span>
+                    <span className="font-mono text-sm font-medium text-ink">
+                      {verifyResult.status === 'tampered'
+                        ? `${verifyResult.verified_count} / ${verifyResult.chained_count}`
+                        : verifyResult.verified_count}
+                    </span>
+                  </div>
+                  <div className="px-4 py-3 space-y-1">
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-xs font-medium text-mute">Older Audit Records</span>
+                      <span className="font-mono text-sm font-medium text-ink">
+                        {verifyResult.legacy_unchained_count}
+                      </span>
+                    </div>
+                    <p className="text-xs text-mute/80">
+                      Created before hash-chain protection was enabled and not cryptographically verified.
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-between gap-4 px-4 py-3">
+                    <span className="text-xs font-medium text-mute">Last Verified</span>
+                    <span className="font-mono text-xs text-ink">
+                      {fmtDT(verifyResult.verified_at)}
+                    </span>
+                  </div>
+                </div>
+              </>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button size="sm" onClick={() => void runVerification()} disabled={verifying}>
+                <RefreshCw size={13} className={verifying ? 'animate-spin' : ''} />
+                Re-verify
+              </Button>
+              <Button size="sm" variant="primary" onClick={() => setVerifyOpen(false)}>
+                Close
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </>
   )
 }

@@ -11,7 +11,6 @@ const toSentenceCase = (v: string) =>
   v.replace(/(^\s*|[.!?]\s+)([a-z])/g, (_, prefix, ch) => prefix + ch.toUpperCase())
 
 export const caseStatuses: { value: string; label: string }[] = [
-  { value: 'open_all', label: 'All Open (Open & In Progress)' },
   { value: 'open', label: 'Open' },
   { value: 'in_progress', label: 'In Progress' },
   { value: 'closed', label: 'Closed' },
@@ -27,31 +26,43 @@ export function CaseForm({
   initial?: Case
   adminFields: boolean
   submitLabel: string
-  onSubmit: (v: { case_number?: string; title: string; description: string; investigatorId?: string; status?: CaseStatus }) => Promise<void>
+  onSubmit: (v: { case_number?: string; title: string; description: string; investigatorId?: string; investigatorIds?: string[]; status?: CaseStatus }) => Promise<void>
   onCancel: () => void
 }) {
   const { users, cases } = useApp()
+  const initialInvIds = useMemo(
+    () =>
+      initial?.investigatorIds?.length
+        ? initial.investigatorIds
+        : initial?.investigatorId
+        ? [initial.investigatorId]
+        : [],
+    [initial],
+  )
   const investigators = useMemo(
-    () => users.filter((u) => u.role === 'investigator' && (u.status === 'Active' || u.id === initial?.investigatorId)),
-    [users, initial?.investigatorId],
+    () => users.filter((u) => u.role === 'investigator' && (u.status === 'Active' || initialInvIds.includes(u.id))),
+    [users, initialInvIds],
   )
   const activeCountByInv = useMemo(() => {
     const counts: Record<string, number> = {}
     for (const c of cases) {
       const s = c.status.toLowerCase()
-      if (c.investigatorId && (s === 'open' || s === 'in_progress')) {
-        counts[c.investigatorId] = (counts[c.investigatorId] || 0) + 1
+      if (s === 'open' || s === 'in_progress') {
+        const ids = c.investigatorIds?.length ? c.investigatorIds : c.investigatorId ? [c.investigatorId] : []
+        for (const invId of ids) {
+          counts[invId] = (counts[invId] || 0) + 1
+        }
       }
     }
     return counts
   }, [cases])
 
-  const [caseNumber, setCaseNumber] = useState(
+  const [caseNumber] = useState(
     initial?.caseNumber || `FT-${new Date().getFullYear()}-${String(cases.length + 1).padStart(3, '0')}`
   )
   const [title, setTitle] = useState(initial?.title ?? '')
   const [description, setDescription] = useState(initial?.description ?? '')
-  const [investigatorId, setInv] = useState(initial?.investigatorId ?? '')
+  const [investigatorIds, setInvIds] = useState<string[]>(initialInvIds)
   const [invSearch, setInvSearch] = useState('')
   const [invOpen, setInvOpen] = useState(false)
   const invBoxRef = useRef<HTMLDivElement>(null)
@@ -69,7 +80,7 @@ export function CaseForm({
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [invOpen])
 
-  const selectedInv = investigators.find((u) => u.id === investigatorId)
+  const selectedInvs = investigators.filter((u) => investigatorIds.includes(u.id))
   const filteredInvestigators = useMemo(() => {
     const q = invSearch.trim().toLowerCase()
     if (!q) return investigators
@@ -91,7 +102,8 @@ export function CaseForm({
         case_number: caseNumber.trim(),
         title: title.trim(),
         description: description.trim(),
-        investigatorId: investigatorId || undefined,
+        investigatorId: investigatorIds[0] || undefined,
+        investigatorIds,
         status: initial ? initial.status : 'open',
       })
     } catch (err: any) {
@@ -102,7 +114,7 @@ export function CaseForm({
   }
 
   return (
-    <form onSubmit={submit} className="space-y-4">
+    <form onSubmit={submit} className="space-y-5 py-1">
       {errors.form && (
         <div className="p-3 rounded-lg border border-bad/30 bg-bad/10 text-bad text-xs">
           {errors.form}
@@ -114,9 +126,10 @@ export function CaseForm({
           <Input
             value={caseNumber}
             maxLength={50}
-            onChange={(e) => setCaseNumber(e.target.value)}
-            placeholder="e.g. FT-2026-001"
-            disabled={submitting || !!initial}
+            readOnly
+            disabled
+            tabIndex={-1}
+            className="font-mono cursor-default"
           />
         </Field>
       )}
@@ -133,6 +146,7 @@ export function CaseForm({
 
       <Field label="Description" error={errors.description}>
         <Textarea
+          rows={4}
           value={description}
           maxLength={5000}
           onChange={(e) => setDescription(toSentenceCase(e.target.value))}
@@ -143,33 +157,52 @@ export function CaseForm({
 
       {adminFields && (
         <div ref={invBoxRef} className="relative">
-          <span className="block text-xs font-medium text-mute mb-1.5">Assigned Investigator</span>
+          <span className="block text-xs font-medium text-mute mb-1.5">Assigned Investigators</span>
+          {selectedInvs.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {selectedInvs.map((u) => (
+                <span
+                  key={u.id}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-gold/30 bg-gold/10 px-2 py-1 text-xs text-gold"
+                >
+                  <span>{u.name}</span>
+                  {!submitting && (
+                    <button
+                      type="button"
+                      onClick={() => setInvIds((prev) => prev.filter((id) => id !== u.id))}
+                      aria-label={`Remove ${u.name}`}
+                      className="hover:text-ink"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="relative">
             <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-mute pointer-events-none" />
             <Input
-              value={invOpen ? invSearch : selectedInv ? `${selectedInv.name} (${activeCountByInv[selectedInv.id] || 0} active)` : ''}
-              onFocus={() => {
-                setInvSearch('')
-                setInvOpen(true)
-              }}
+              value={invSearch}
+              onFocus={() => setInvOpen(true)}
               onChange={(e) => {
                 setInvSearch(e.target.value)
                 if (!invOpen) setInvOpen(true)
               }}
-              placeholder="Unassigned — search investigators by name or email…"
+              placeholder="Search investigators by name or email…"
               className="pl-9 pr-14"
               maxLength={150}
               disabled={submitting}
             />
             <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
-              {investigatorId && !submitting && (
+              {investigatorIds.length > 0 && !submitting && (
                 <button
                   type="button"
                   onClick={() => {
-                    setInv('')
+                    setInvIds([])
                     setInvSearch('')
                   }}
-                  aria-label="Clear investigator"
+                  aria-label="Clear investigators"
                   className="p-1 text-mute hover:text-ink rounded"
                 >
                   <X size={14} />
@@ -189,35 +222,20 @@ export function CaseForm({
 
           {invOpen && (
             <div className="absolute z-30 mt-1 w-full rounded-lg border border-line bg-panel shadow-2xl max-h-56 overflow-y-auto py-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setInv('')
-                  setInvSearch('')
-                  setInvOpen(false)
-                }}
-                className={cn(
-                  'w-full flex items-center justify-between px-3 py-2 text-sm text-left hover:bg-surface transition-colors',
-                  !investigatorId && 'text-gold bg-gold/5',
-                )}
-              >
-                <span>Unassigned</span>
-                {!investigatorId && <Check size={14} className="text-gold" />}
-              </button>
               {filteredInvestigators.length === 0 ? (
                 <div className="px-3 py-3 text-xs text-mute text-center">No matching investigators found</div>
               ) : (
                 filteredInvestigators.map((u) => {
                   const count = activeCountByInv[u.id] || 0
-                  const isSelected = investigatorId === u.id
+                  const isSelected = investigatorIds.includes(u.id)
                   return (
                     <button
                       key={u.id}
                       type="button"
                       onClick={() => {
-                        setInv(u.id)
-                        setInvSearch('')
-                        setInvOpen(false)
+                        setInvIds((prev) =>
+                          prev.includes(u.id) ? prev.filter((id) => id !== u.id) : [...prev, u.id],
+                        )
                       }}
                       className={cn(
                         'w-full flex items-center justify-between gap-3 px-3 py-2 text-sm text-left hover:bg-surface transition-colors',
@@ -314,17 +332,12 @@ export default function Cases() {
         title={isAdmin ? 'Case Management' : 'My Cases'}
         description={isAdmin ? 'Create, assign and track every investigation.' : 'Investigations assigned to you.'}
         actions={
-          <div className="flex items-center gap-2">
-            <Button size="sm" onClick={() => refreshCases()} disabled={loadingCases}>
-              <RefreshCw size={14} className={loadingCases ? 'animate-spin' : ''} />
+          isAdmin ? (
+            <Button variant="primary" onClick={() => setOpen(true)}>
+              <Plus size={16} />
+              Create Case
             </Button>
-            {isAdmin && (
-              <Button variant="primary" onClick={() => setOpen(true)}>
-                <Plus size={16} />
-                Create Case
-              </Button>
-            )}
-          </div>
+          ) : undefined
         }
       />
 

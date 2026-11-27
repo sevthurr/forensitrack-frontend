@@ -1,26 +1,20 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { Briefcase, FolderCheck, FolderOpenDot, Package, ArrowRightLeft, FilePlus2, ShieldCheck, ShieldAlert, StickyNote, FolderPlus, UserCog, Eye, PenLine, AlertCircle, RefreshCw } from 'lucide-react'
+import { Clock3, FolderCheck, FolderOpenDot, Package, AlertCircle, RefreshCw } from 'lucide-react'
 import { useApp } from '../store/AppContext'
-import { Badge, Button, Card, DataTable, KpiCard, LinkCell, Mono, PageHeader, SectionTitle, EmptyState, ChartSkeleton, ActivitySkeleton } from '../components/ui'
-import { fmtDT, fmtD } from '../lib/utils'
+import { Badge, Button, Card, DataTable, KpiCard, LinkCell, Mono, PageHeader, SectionTitle, Select, EmptyState, ChartSkeleton } from '../components/ui'
+import { fmtD } from '../lib/utils'
 import { api, type DashboardStats, type EvidenceItem } from '../services/api'
 
 const pieColors = ['#D4AF37', '#F5F5F5', '#A1A1AA', '#71717A', '#3F3F46']
 const barFill = ['#F5F5F5', '#D4AF37', '#52525B']
 
-const actionIcon: Record<string, typeof Eye> = {
-  'Case Created': FolderPlus,
-  'Case Updated': PenLine,
-  'Evidence Registered': FilePlus2,
-  'Evidence Viewed': Eye,
-  'Evidence Verified': ShieldCheck,
-  'Verification Mismatch': ShieldAlert,
-  'Custody Transferred': ArrowRightLeft,
-  'Case Note Added': StickyNote,
-  'User Account Updated': UserCog,
-  'User Created': UserCog,
+function getTimeGreeting(): string {
+  const hour = new Date().getHours()
+  if (hour < 12) return 'Good morning'
+  if (hour < 18) return 'Good afternoon'
+  return 'Good evening'
 }
 
 export default function Dashboard() {
@@ -28,6 +22,7 @@ export default function Dashboard() {
   const nav = useNavigate()
   const [stats, setStats] = useState<DashboardStats | null>(null)
   const [recentEvidence, setRecentEvidence] = useState<EvidenceItem[]>([])
+  const [daysWindow, setDaysWindow] = useState<'7' | '30'>('30')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -37,7 +32,7 @@ export default function Dashboard() {
       setError(null)
       const [statsData, evidenceRes] = await Promise.all([
         api.dashboard.getStats(),
-        api.evidence.list({ limit: 5 }).catch(() => ({ total: 0, items: [] })),
+        api.evidence.list({ limit: 100 }).catch(() => ({ total: 0, items: [] })),
       ])
       setStats(statsData)
       setRecentEvidence(evidenceRes.items || [])
@@ -52,6 +47,15 @@ export default function Dashboard() {
   useEffect(() => {
     fetchDashboardData()
   }, [])
+
+  const filteredRecentEvidence = useMemo(() => {
+    const days = Number(daysWindow)
+    const cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000
+    return recentEvidence.filter((item) => {
+      const ts = new Date(item.created_at).getTime()
+      return Number.isNaN(ts) || ts >= cutoffMs
+    })
+  }, [recentEvidence, daysWindow])
 
   const statusData = useMemo(() => {
     if (!stats) return []
@@ -89,34 +93,26 @@ export default function Dashboard() {
     )
   }
 
-  const openCasesCount = (stats?.open_cases || 0) + (stats?.in_progress_cases || 0)
+  const openCasesCount = stats?.open_cases || 0
+  const inProgressCasesCount = stats?.in_progress_cases || 0
   const totalCasesCount = stats?.total_cases || 0
   const totalEvidenceCount = stats?.total_evidence || 0
   const closedCasesCount = stats?.closed_cases || 0
-  const activity = stats?.recent_activity || []
+  const greeting = getTimeGreeting()
+  const firstName = (me?.name || 'User').trim().split(/\s+/)[0] || 'User'
 
   return (
     <>
       <PageHeader
-        title={isAdmin ? 'System Overview' : 'My Overview'}
-        description={isAdmin ? 'System-wide view of cases, evidence and recent activity.' : `Assigned-case view for ${me?.name}.`}
-        actions={
-          <Button size="sm" onClick={fetchDashboardData} className="flex items-center gap-1.5" disabled={loading}>
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-            Refresh
-          </Button>
+        title={`${greeting}, ${firstName}!`}
+        description={
+          isAdmin
+            ? "Here's what's happening across your cases and evidence today."
+            : "Here's a quick look at your assigned cases and evidence today."
         }
       />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          icon={Briefcase}
-          label="Total Cases"
-          value={totalCasesCount}
-          description={isAdmin ? 'All cases in the system' : 'Cases assigned to you'}
-          loading={isInitialLoading}
-          to="/cases"
-        />
         <KpiCard
           icon={Package}
           label="Evidence Records"
@@ -129,9 +125,17 @@ export default function Dashboard() {
           icon={FolderOpenDot}
           label="Open Cases"
           value={openCasesCount}
-          description="Open or in-progress investigations"
+          description="Awaiting initial investigation"
           loading={isInitialLoading}
-          to="/cases?status=open_all"
+          to="/cases?status=open"
+        />
+        <KpiCard
+          icon={Clock3}
+          label="In Progress Cases"
+          value={inProgressCasesCount}
+          description="Active investigations"
+          loading={isInitialLoading}
+          to="/cases?status=in_progress"
         />
         <KpiCard
           icon={FolderCheck}
@@ -212,60 +216,41 @@ export default function Dashboard() {
         </Card>
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-5 mt-4">
-        <div className="xl:col-span-3 min-w-0">
-          <SectionTitle action={<Link to="/evidence"><Button size="sm">View All</Button></Link>}>
-            Recent Evidence
-          </SectionTitle>
-          <DataTable
-            paginate={false}
-            loading={isInitialLoading}
-            skeletonRows={4}
-            rows={recentEvidence}
-            rowKey={(e) => e.id}
-            onRowClick={(e) => nav(`/evidence/${e.id}`)}
-            columns={[
-              { key: 'id', header: 'Evidence ID', cell: (e) => <LinkCell to={`/evidence/${e.id}`}>{e.evidence_number || e.id}</LinkCell> },
-              { key: 'f', header: 'Filename', cell: (e) => <span className="block max-w-[200px] truncate">{e.original_filename}</span> },
-              { key: 'c', header: 'Case ID', hide: 'sm', cell: (e) => <Mono>{e.case_id.slice(0, 8)}…</Mono> },
-              { key: 't', header: 'Type', cell: (e) => <Badge tone="neutral">{e.file_type || 'File'}</Badge> },
-              { key: 'd', header: 'Registered', hide: 'md', cell: (e) => <Mono>{fmtD(e.created_at)}</Mono> },
-            ]}
-          />
-        </div>
-
-        <div className="xl:col-span-2 min-w-0">
-          <SectionTitle>Recent Activity</SectionTitle>
-          <Card className="p-2">
-            {isInitialLoading ? (
-              <ActivitySkeleton count={5} />
-            ) : activity.length === 0 ? (
-              <EmptyState title="No recent activity" description="Security actions and audit logs will record automatically." />
-            ) : (
-              activity.map((a) => {
-                const Icon = actionIcon[a.action] ?? Eye
-                const bad = a.action.includes('Mismatch') || a.action.includes('Deactivated')
-                return (
-                  <div key={a.id} className="flex gap-3 p-3 rounded-lg hover:bg-white/[0.02]">
-                    <span className={`h-8 w-8 shrink-0 rounded-lg grid place-items-center ${bad ? 'bg-bad/10 text-bad' : 'bg-gold/10 text-gold'}`}>
-                      <Icon size={16} />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-sm flex flex-wrap items-center gap-2">
-                        {a.action}
-                        {bad && <Badge tone="bad">Alert</Badge>}
-                      </div>
-                      <p className="text-xs text-mute truncate">
-                        {a.actor_name || 'System'} · {a.entity_type} {a.entity_id ? `(${String(a.entity_id).slice(0, 8)})` : ''}
-                      </p>
-                      <p className="font-mono text-[11px] text-mute/70">{fmtDT(a.created_at)}</p>
-                    </div>
-                  </div>
-                )
-              })
-            )}
-          </Card>
-        </div>
+      <div className="mt-4">
+        <SectionTitle
+          action={
+            <div className="flex items-center gap-2">
+              <Select
+                aria-label="Filter recent evidence timeframe"
+                value={daysWindow}
+                onChange={(e) => setDaysWindow(e.target.value as '7' | '30')}
+                className="h-8 w-36 text-xs"
+              >
+                <option value="7">Last 7 days</option>
+                <option value="30">Last 30 days</option>
+              </Select>
+              <Link to="/evidence"><Button size="sm">View All</Button></Link>
+            </div>
+          }
+        >
+          Recent Evidence
+        </SectionTitle>
+        <DataTable
+          pageSize={10}
+          loading={isInitialLoading}
+          skeletonRows={5}
+          rows={filteredRecentEvidence}
+          rowKey={(e) => e.id}
+          onRowClick={(e) => nav(`/evidence/${e.id}`)}
+          columns={[
+            { key: 'id', header: 'Evidence ID', cell: (e) => <LinkCell to={`/evidence/${e.id}`}>{e.evidence_number || e.id}</LinkCell> },
+            { key: 'f', header: 'Filename', cell: (e) => <span className="block max-w-[280px] truncate">{e.original_filename}</span> },
+            { key: 'c', header: 'Case ID', hide: 'sm', cell: (e) => <Mono>{e.case_id.slice(0, 8)}…</Mono> },
+            { key: 't', header: 'Type', cell: (e) => <Badge tone="neutral">{e.file_type || 'File'}</Badge> },
+            { key: 'd', header: 'Registered', hide: 'md', cell: (e) => <Mono>{fmtD(e.created_at)}</Mono> },
+          ]}
+          empty={<EmptyState title={`No evidence in the last ${daysWindow} days`} description="Try switching to Last 30 days or register new evidence." />}
+        />
       </div>
     </>
   )

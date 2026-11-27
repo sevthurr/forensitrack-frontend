@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, Search, Upload, X } from 'lucide-react'
 import { useApp } from '../store/AppContext'
+import { api, type CustodyRecipientItem } from '../services/api'
 import type { Case, Evidence } from '../lib/types'
 import { Button, Field, Input, Loading, Modal, ModalActions, Select, Textarea } from './ui'
 import { cn, fmtSize, nowLocalInput } from '../lib/utils'
@@ -32,6 +33,9 @@ function RegisterForm({ onClose, fixedCaseId }: { onClose: () => void; fixedCase
   const [description, setDescription] = useState('')
   const [source, setSource] = useState('')
   const [collectorId, setCollectorId] = useState(me!.id)
+  const [collectorSearch, setCollectorSearch] = useState('')
+  const [collectorOpen, setCollectorOpen] = useState(false)
+  const collectorBoxRef = useRef<HTMLDivElement>(null)
   const [collectedAt, setCollectedAt] = useState(nowLocalInput())
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
@@ -41,22 +45,39 @@ function RegisterForm({ onClose, fixedCaseId }: { onClose: () => void; fixedCase
   const ref = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    if (!caseOpen) return
+    if (!caseOpen && !collectorOpen) return
     const handleClickOutside = (e: MouseEvent) => {
       if (caseBoxRef.current && !caseBoxRef.current.contains(e.target as Node)) {
         setCaseOpen(false)
       }
+      if (collectorBoxRef.current && !collectorBoxRef.current.contains(e.target as Node)) {
+        setCollectorOpen(false)
+      }
     }
     document.addEventListener('mousedown', handleClickOutside)
     return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [caseOpen])
+  }, [caseOpen, collectorOpen])
+
+  const activeCollectors = useMemo(
+    () => users.filter((u) => u.status === 'Active'),
+    [users],
+  )
+  const selectedCollector = activeCollectors.find((u) => u.id === collectorId)
+  const filteredCollectors = useMemo(() => {
+    const q = collectorSearch.trim().toLowerCase()
+    if (!q) return activeCollectors
+    return activeCollectors.filter((u) =>
+      `${u.name} ${u.email ?? ''}`.toLowerCase().includes(q),
+    )
+  }, [activeCollectors, collectorSearch])
+
+  const selectedCase = visibleCases.find((c) => c.id === caseId)
 
   const formatCaseOption = (c: Case) => {
     const inv = c.investigatorId ? userName(c.investigatorId) : 'Unassigned'
     return `${shortCaseId(c)} - ${c.title} - ${inv}`
   }
 
-  const selectedCase = visibleCases.find((c) => c.id === caseId)
   const filteredCases = useMemo(() => {
     const q = caseSearch.trim().toLowerCase()
     if (!q) return visibleCases
@@ -85,6 +106,7 @@ function RegisterForm({ onClose, fixedCaseId }: { onClose: () => void; fixedCase
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (busy) return
     const er: Record<string, string> = {}
     if (!caseId) er.caseId = 'Select a case'
     if (!file) er.file = 'Choose a file'
@@ -92,6 +114,7 @@ function RegisterForm({ onClose, fixedCaseId }: { onClose: () => void; fixedCase
     else if (!hash) er.file = hashError || 'The SHA-256 hash is required'
     if (!description.trim()) er.description = 'Description is required'
     if (!source.trim()) er.source = 'Source is required'
+    if (!collectorId) er.collectorId = 'Collector is required'
     if (!collectedAt) er.collectedAt = 'Collection time is required'
     setErrors(er)
     if (Object.keys(er).length) return
@@ -206,7 +229,15 @@ function RegisterForm({ onClose, fixedCaseId }: { onClose: () => void; fixedCase
         {hashError && <span className="block text-xs text-bad mt-1.5">{hashError}</span>}
       </Field>
       <Field label="SHA-256 Hash">
-        <Input readOnly value={hash} maxLength={64} placeholder="Calculated automatically when a file is selected" className="font-mono text-xs" />
+        <Input
+          readOnly
+          disabled
+          tabIndex={-1}
+          value={hash}
+          maxLength={64}
+          placeholder="Calculated automatically when a file is selected"
+          className="font-mono text-xs cursor-default"
+        />
       </Field>
       <Field label="Evidence Description" error={errors.description}>
         <Textarea
@@ -225,18 +256,63 @@ function RegisterForm({ onClose, fixedCaseId }: { onClose: () => void; fixedCase
             placeholder="e.g. Suspect laptop NW-0447"
           />
         </Field>
-        <Field label="Collector">
-          <Select value={collectorId} onChange={(e) => setCollectorId(e.target.value)}>
-            {users.filter((u) => u.status === 'Active').map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
-          </Select>
-        </Field>
+        <div ref={collectorBoxRef} className="relative">
+          <Field label="Collector" error={errors.collectorId}>
+            <div className="relative">
+              <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-mute pointer-events-none" />
+              <Input
+                value={collectorOpen ? collectorSearch : selectedCollector?.name || userName(collectorId)}
+                onFocus={() => {
+                  setCollectorSearch('')
+                  setCollectorOpen(true)
+                }}
+                onChange={(e) => {
+                  setCollectorSearch(e.target.value)
+                  setCollectorOpen(true)
+                }}
+                placeholder="Search collector by name or email…"
+                className="pl-9"
+              />
+            </div>
+          </Field>
+          {collectorOpen && (
+            <div className="absolute z-20 mt-1 w-full rounded-lg border border-line bg-panel shadow-xl max-h-48 overflow-y-auto">
+              {filteredCollectors.length === 0 ? (
+                <div className="px-3 py-2.5 text-xs text-mute">No matching collectors found.</div>
+              ) : (
+                filteredCollectors.map((u) => (
+                  <button
+                    key={u.id}
+                    type="button"
+                    onClick={() => {
+                      setCollectorId(u.id)
+                      setCollectorSearch('')
+                      setCollectorOpen(false)
+                    }}
+                    className={`w-full text-left px-3 py-2 text-xs transition-colors flex items-center justify-between gap-2 hover:bg-surface ${
+                      u.id === collectorId ? 'bg-gold/10 text-gold' : 'text-ink'
+                    }`}
+                  >
+                    <span className="truncate font-medium">{u.name}</span>
+                    {u.email && <span className="text-[11px] text-mute truncate">{u.email}</span>}
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
       </div>
       <Field label="Collection Date and Time" error={errors.collectedAt}>
         <Input type="datetime-local" value={collectedAt} onChange={(e) => setCollectedAt(e.target.value)} />
       </Field>
+      <p className="text-xs text-mute rounded-lg border border-line bg-surface px-3 py-2">
+        By registering this evidence, you (<span className="text-ink font-medium">{me?.name}</span>) accept initial custody at intake.
+      </p>
       <ModalActions>
-        <Button type="button" onClick={onClose}>Cancel</Button>
-        <Button type="submit" variant="primary">Register Evidence</Button>
+        <Button type="button" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button type="submit" variant="primary" disabled={busy}>
+          {busy ? 'Registering…' : 'Register Evidence'}
+        </Button>
       </ModalActions>
     </form>
   )
@@ -251,38 +327,87 @@ export function TransferModal({ open, onClose, evidence }: { open: boolean; onCl
 }
 
 function TransferForm({ evidence, onClose }: { evidence: Evidence; onClose: () => void }) {
-  const { users, userName, transferCustody, toast } = useApp()
+  const { userName, transferCustody, toast } = useApp()
+  const [recipients, setRecipients] = useState<CustodyRecipientItem[]>([])
+  const [loadingRecipients, setLoadingRecipients] = useState(true)
+  const [recipientsError, setRecipientsError] = useState('')
   const [toId, setToId] = useState('')
   const [reason, setReason] = useState('')
   const [remarks, setRemarks] = useState('')
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const submit = (e: React.FormEvent) => {
+  const [submitError, setSubmitError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    setLoadingRecipients(true)
+    setRecipientsError('')
+    api.custody
+      .getEligibleRecipients(evidence.id)
+      .then((list) => {
+        if (!cancelled) setRecipients(list || [])
+      })
+      .catch((err: any) => {
+        if (!cancelled) setRecipientsError(err?.detail || err?.message || 'Unable to load eligible recipients.')
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRecipients(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [evidence.id])
+
+  const recipientName = (id: string) =>
+    recipients.find((r) => r.id === id)?.full_name || userName(id)
+
+  const currentCustodianDisplay = evidence.custodianName || userName(evidence.custodianId)
+
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (busy) return
     const er: Record<string, string> = {}
-    if (!toId) er.toId = 'Select a receiving investigator'
-    if (!reason.trim()) er.reason = 'Reason is required'
+    if (!toId) er.toId = 'Select a receiving custodian'
+    if (reason.trim().length < 3) er.reason = 'Reason must be at least 3 characters'
     setErrors(er)
+    setSubmitError('')
     if (Object.keys(er).length) return
-    transferCustody(evidence.id, toId, reason.trim(), remarks.trim())
-    toast(`Custody of ${evidence.id} transferred to ${userName(toId)}`)
-    onClose()
+
+    setBusy(true)
+    try {
+      await transferCustody(evidence.id, toId, reason.trim(), remarks.trim())
+      toast(`Custody of ${evidence.evidenceNumber || evidence.id} transferred to ${recipientName(toId)}`)
+      onClose()
+    } catch (err: any) {
+      setSubmitError(err?.detail || err?.message || 'Custody transfer failed. Please try again.')
+    } finally {
+      setBusy(false)
+    }
   }
+
   return (
     <form onSubmit={submit} className="space-y-4">
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Evidence ID"><Input readOnly value={evidence.id} className="font-mono" /></Field>
-        <Field label="Current Custodian"><Input readOnly value={userName(evidence.custodianId)} /></Field>
+        <Field label="Evidence ID"><Input readOnly value={evidence.evidenceNumber || evidence.id} className="font-mono" /></Field>
+        <Field label="Current Custodian"><Input readOnly value={currentCustodianDisplay} /></Field>
       </div>
-      <Field label="Receiving Investigator" error={errors.toId}>
-        <Select value={toId} onChange={(e) => setToId(e.target.value)}>
-          <option value="">Select recipient…</option>
-          {users.filter((u) => u.status === 'Active' && u.id !== evidence.custodianId).map((u) => <option key={u.id} value={u.id}>{u.name} ({u.role === 'admin' ? 'Administrator' : 'Investigator'})</option>)}
+      <Field label="Receiving Custodian" error={errors.toId || recipientsError}>
+        <Select value={toId} disabled={busy || loadingRecipients} onChange={(e) => setToId(e.target.value)}>
+          <option value="">
+            {loadingRecipients ? 'Loading eligible recipients…' : recipients.length === 0 ? 'No eligible recipients available' : 'Select recipient…'}
+          </option>
+          {recipients.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.full_name} ({r.role === 'administrator' ? 'Administrator' : 'Investigator'})
+            </option>
+          ))}
         </Select>
       </Field>
       <Field label="Transfer Reason" error={errors.reason}>
         <Input
           value={reason}
           maxLength={250}
+          disabled={busy}
           onChange={(e) => setReason(toSentenceCase(e.target.value))}
           placeholder="e.g. Specialist analysis required"
         />
@@ -291,13 +416,237 @@ function TransferForm({ evidence, onClose }: { evidence: Evidence; onClose: () =
         <Textarea
           value={remarks}
           maxLength={1000}
+          disabled={busy}
           onChange={(e) => setRemarks(toSentenceCase(e.target.value))}
           placeholder="Optional handling notes"
         />
       </Field>
+      {submitError && (
+        <div className="rounded-lg border border-bad/40 bg-bad/10 px-3.5 py-2.5 text-xs text-bad">
+          {submitError}
+        </div>
+      )}
       <ModalActions>
-        <Button type="button" onClick={onClose}>Cancel</Button>
-        <Button type="submit" variant="primary">Confirm Transfer</Button>
+        <Button type="button" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button type="submit" variant="primary" disabled={busy || loadingRecipients}>
+          {busy ? 'Transferring…' : 'Confirm Transfer'}
+        </Button>
+      </ModalActions>
+    </form>
+  )
+}
+
+function formatRecoveryError(err: any): string {
+  const detail = typeof err?.detail === 'string' ? err.detail : typeof err?.message === 'string' ? err.message : ''
+  if (detail.includes('BACKUP_MISSING')) {
+    return 'Protected backup is missing or has not been initialized for this evidence item.'
+  }
+  if (detail.includes('BACKUP_INTEGRITY_MISMATCH')) {
+    return 'Protected backup failed SHA-256 verification against the registered hash. Recovery aborted.'
+  }
+  if (detail.includes('LOCAL_HASH_MISMATCH')) {
+    return 'Selected local file does not match the immutable registered SHA-256 hash. Only an exact original may be used.'
+  }
+  if (detail.includes('PRESERVATION_FAILED')) {
+    return 'Failed to preserve the altered evidence copy before recovery. Recovery aborted to prevent data loss.'
+  }
+  if (detail.includes('STORAGE_ERROR')) {
+    return 'Storage service error while retrieving or storing recovery files. Please try again.'
+  }
+  return detail || 'Evidence recovery failed. No active reference was changed.'
+}
+
+export function RecoverEvidenceModal({
+  open,
+  onClose,
+  evidence,
+  integrityStatus = 'Integrity Mismatch / Review Required',
+  onRecovered,
+}: {
+  open: boolean
+  onClose: () => void
+  evidence: Evidence
+  integrityStatus?: string
+  onRecovered?: () => void
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      wide
+      title="Recover Original Evidence"
+      description="Restore the active evidence file using a SHA-256 verified source. Any altered primary file is preserved before recovery."
+    >
+      {open && (
+        <RecoverForm
+          evidence={evidence}
+          integrityStatus={integrityStatus}
+          onClose={onClose}
+          onRecovered={onRecovered}
+        />
+      )}
+    </Modal>
+  )
+}
+
+function RecoverForm({
+  evidence,
+  integrityStatus,
+  onClose,
+  onRecovered,
+}: {
+  evidence: Evidence
+  integrityStatus: string
+  onClose: () => void
+  onRecovered?: () => void
+}) {
+  const { recoverEvidence, toast } = useApp()
+  const hasBackup = Boolean(evidence.hasArchive)
+  const [method, setMethod] = useState<'protected_backup' | 'local_original'>(
+    hasBackup ? 'protected_backup' : 'local_original',
+  )
+  const [reason, setReason] = useState('')
+  const [localFile, setLocalFile] = useState<File | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const trimmed = reason.trim()
+    if (!trimmed) {
+      setError('Recovery reason is required.')
+      return
+    }
+    if (method === 'protected_backup' && !hasBackup) {
+      setError('Protected backup is not available for this evidence item.')
+      return
+    }
+    if (method === 'local_original' && !localFile) {
+      setError('Select the locally preserved original file to verify and restore.')
+      return
+    }
+
+    setBusy(true)
+    setError('')
+    try {
+      await recoverEvidence(
+        evidence.id,
+        method,
+        trimmed,
+        method === 'local_original' ? localFile ?? undefined : undefined,
+      )
+      toast('Original evidence verified and recovered')
+      onRecovered?.()
+      onClose()
+    } catch (err: any) {
+      setError(formatRecoveryError(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <div className="rounded-lg border border-line bg-surface p-3.5 space-y-2 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-mono text-xs text-gold">{evidence.evidenceNumber || evidence.id}</span>
+          <span className="text-xs text-mute">Status: <span className="text-ink">{integrityStatus}</span></span>
+        </div>
+        <div className="font-mono text-xs text-ink break-all">{evidence.filename}</div>
+        <div>
+          <div className="text-[11px] uppercase tracking-wider text-mute mb-0.5">Registered SHA-256</div>
+          <div className="font-mono text-xs text-ink break-all">{evidence.hash}</div>
+        </div>
+      </div>
+
+      <Field label="Recovery Method">
+        <div className="grid gap-2 sm:grid-cols-2">
+          <button
+            type="button"
+            disabled={!hasBackup || busy}
+            onClick={() => { setMethod('protected_backup'); setError('') }}
+            className={cn(
+              'rounded-lg border px-3.5 py-2.5 text-left text-sm transition-colors',
+              method === 'protected_backup'
+                ? 'border-gold bg-gold/10 text-ink'
+                : 'border-line bg-surface text-mute hover:text-ink',
+              !hasBackup && 'opacity-50 cursor-not-allowed',
+            )}
+          >
+            <div className="font-medium text-ink">Protected Backup</div>
+            <div className="text-xs text-mute mt-0.5">
+              {hasBackup ? 'Restore from evidence-archive' : 'No archive initialized'}
+            </div>
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => { setMethod('local_original'); setError('') }}
+            className={cn(
+              'rounded-lg border px-3.5 py-2.5 text-left text-sm transition-colors',
+              method === 'local_original'
+                ? 'border-gold bg-gold/10 text-ink'
+                : 'border-line bg-surface text-mute hover:text-ink',
+            )}
+          >
+            <div className="font-medium text-ink">Local Original</div>
+            <div className="text-xs text-mute mt-0.5">Upload and verify local copy</div>
+          </button>
+        </div>
+      </Field>
+
+      {method === 'local_original' && (
+        <Field label="Locally Preserved Original">
+          <input
+            ref={fileRef}
+            type="file"
+            hidden
+            onChange={(e) => { setLocalFile(e.target.files?.[0] ?? null); setError('') }}
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => fileRef.current?.click()}
+            className="w-full rounded-lg border border-dashed border-line bg-surface hover:border-gold/60 px-4 py-4 text-center transition-colors"
+          >
+            <Upload size={18} className="mx-auto text-gold mb-1" />
+            {localFile ? (
+              <span className="block text-sm">
+                <span className="font-mono text-[13px]">{localFile.name}</span>{' '}
+                <span className="text-mute">· {fmtSize(localFile.size)}</span>
+              </span>
+            ) : (
+              <span className="block text-sm text-mute">Click to select local original file</span>
+            )}
+          </button>
+          <p className="text-xs text-mute mt-1">
+            The backend calculates SHA-256 from the uploaded bytes and rejects any file that differs from the registered hash.
+          </p>
+        </Field>
+      )}
+
+      <Field label="Reason for Recovery">
+        <Textarea
+          value={reason}
+          maxLength={500}
+          disabled={busy}
+          onChange={(e) => setReason(toSentenceCase(e.target.value))}
+          placeholder="Document why original evidence recovery is being performed…"
+        />
+      </Field>
+
+      {error && (
+        <div className="rounded-lg border border-bad/40 bg-bad/10 px-3.5 py-2.5 text-xs text-bad">
+          {error}
+        </div>
+      )}
+
+      <ModalActions>
+        <Button type="button" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button type="submit" variant="primary" disabled={busy}>
+          {busy ? 'Verifying & Recovering…' : 'Confirm Recovery'}
+        </Button>
       </ModalActions>
     </form>
   )

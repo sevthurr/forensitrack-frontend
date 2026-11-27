@@ -24,10 +24,31 @@ async function getAccessToken(): Promise<string | null> {
 interface RequestOptions extends RequestInit {
   params?: Record<string, string | number | boolean | undefined | null>
   asBlob?: boolean
+  _retried?: boolean
+}
+
+const PUBLIC_AUTH_HASH_PREFIXES = ['#/login', '#/accept-invite', '#/mfa-setup', '#/mfa-verify']
+let isHandlingUnauthorized = false
+
+async function handleUnauthorizedSession(): Promise<void> {
+  if (isHandlingUnauthorized) return
+  isHandlingUnauthorized = true
+  try {
+    await supabase.auth.signOut().catch(() => {})
+    if (typeof window !== 'undefined') {
+      const hash = window.location.hash || ''
+      const onAuthPage = PUBLIC_AUTH_HASH_PREFIXES.some((p) => hash.startsWith(p))
+      if (!onAuthPage) {
+        window.location.hash = '#/login'
+      }
+    }
+  } finally {
+    isHandlingUnauthorized = false
+  }
 }
 
 async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-  const { params, headers = {}, asBlob, ...rest } = options
+  const { params, headers = {}, asBlob, _retried, ...rest } = options
   
   let url = `${API_BASE_URL.replace(/\/+$/, '')}/${endpoint.replace(/^\/+/, '')}`
   
@@ -45,12 +66,14 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
   }
 
   const reqHeaders = new Headers(headers)
+  const hadExplicitAuth = reqHeaders.has('Authorization')
+  let usedToken: string | null = null
 
   // Attach Supabase access token if available and not already provided
-  if (!reqHeaders.has('Authorization')) {
-    const token = await getAccessToken()
-    if (token) {
-      reqHeaders.set('Authorization', `Bearer ${token}`)
+  if (!hadExplicitAuth) {
+    usedToken = await getAccessToken()
+    if (usedToken) {
+      reqHeaders.set('Authorization', `Bearer ${usedToken}`)
     }
   }
 
@@ -72,6 +95,17 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
   }
 
   if (!response.ok) {
+    if (response.status === 401) {
+      if (!_retried && !hadExplicitAuth) {
+        const { data, error } = await supabase.auth.refreshSession().catch(() => ({ data: { session: null }, error: true }))
+        const refreshedToken = !error ? data?.session?.access_token : null
+        if (refreshedToken && refreshedToken !== usedToken) {
+          return request<T>(endpoint, { ...options, _retried: true })
+        }
+      }
+      await handleUnauthorizedSession()
+    }
+
     let detail = `Request failed with status ${response.status}`
     let data: any = null
     try {
@@ -93,11 +127,6 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
       } catch {
         // ignore
       }
-    }
-
-    if (response.status === 401) {
-      // Trigger logout if token expired
-      console.warn('API returned 401 Unauthorized for:', url)
     }
 
     throw new ApiError(response.status, detail, data)
@@ -182,6 +211,12 @@ export interface CaseItem {
   status: 'open' | 'in_progress' | 'closed'
   created_by: string
   investigator_id?: string | null
+  assigned_investigators?: {
+    investigator_id: string
+    full_name: string
+    assigned_by: string
+    assigned_at: string
+  }[]
   created_at: string
   updated_at: string
 }
@@ -217,6 +252,10 @@ export interface EvidenceItem {
   file_type?: string | null
   file_size: number
   storage_path: string
+  active_storage_path?: string | null
+  archive_storage_path?: string | null
+  has_archive?: boolean
+  is_recovered?: boolean
   sha256_hash: string
   source_description?: string | null
   collected_by: string
@@ -224,6 +263,8 @@ export interface EvidenceItem {
   collected_at: string
   registered_by: string
   registered_by_name?: string | null
+  initial_custodian?: string | null
+  initial_custodian_name?: string | null
   current_custodian: string
   current_custodian_name?: string | null
   created_at: string
@@ -232,21 +273,22 @@ export interface EvidenceItem {
 export interface VerificationItem {
   id: string
   evidence_id: string
+  verification_method: 'stored_file' | 'uploaded_file' | string
+  registered_hash: string
+  computed_hash: string
+  is_match: boolean
+  match_result: 'MATCH' | 'MISMATCH' | string
   verified_by: string
-  verifier_name?: string | null
-  verification_type: 'stored' | 'uploaded'
-  expected_hash: string
-  calculated_hash: string
-  is_valid: boolean
+  verified_by_name?: string | null
   verified_at: string
-  notes?: string | null
 }
 
 export interface CustodyTransferItem {
   id: string
   evidence_id: string
   evidence_number?: string | null
-  from_custodian: string
+  event_type?: 'INITIAL_CUSTODY' | 'TRANSFER' | string
+  from_custodian: string | null
   from_custodian_name?: string | null
   to_custodian: string
   to_custodian_name?: string | null
@@ -254,6 +296,34 @@ export interface CustodyTransferItem {
   transferred_by_name?: string | null
   transfer_reason: string
   transferred_at: string
+  collected_at?: string | null
+  collected_by?: string | null
+  collected_by_name?: string | null
+}
+
+export interface CustodyRecipientItem {
+  id: string
+  full_name: string
+  role: 'administrator' | 'investigator'
+}
+
+export interface EvidenceRecoveryItem {
+  id: string
+  evidence_id: string
+  recovery_method: 'protected_backup' | 'local_original'
+  recovery_reason: string
+  registered_sha256: string
+  recovered_sha256: string
+  previous_storage_path: string
+  new_storage_path: string
+  preserved_altered_path?: string | null
+  altered_sha256?: string | null
+  previous_object_status: string
+  recovered_by: string
+  recovered_by_name?: string | null
+  recovered_at: string
+  has_archive: boolean
+  is_recovered: boolean
 }
 
 export interface AuditLogItem {
@@ -264,7 +334,42 @@ export interface AuditLogItem {
   entity_type: string
   entity_id?: string | null
   details: Record<string, any>
+  resolved_users?: Record<string, string>
   created_at: string
+  sequence_number?: number | null
+  prev_hash?: string | null
+  entry_hash?: string | null
+}
+
+export interface AuditCheckpoint {
+  sequence_number: number
+  head_hash: string
+  verified_at: string
+  hash_version: string
+}
+
+export interface AuditIntegrityFailure {
+  sequence_number?: number | null
+  log_id?: string | null
+  reason: string
+  detail: string
+}
+
+export interface AuditVerificationResult {
+  status: 'valid' | 'tampered' | 'uninitialized' | 'verification_error'
+  hash_version: string
+  total_records: number
+  legacy_unchained_count: number
+  legacy_unchained_baseline?: number | null
+  chained_count: number
+  verified_count: number
+  latest_sequence?: number | null
+  head_hash?: string | null
+  verified_at: string
+  checkpoint?: AuditCheckpoint | null
+  checkpoint_status: 'not_provided' | 'matched' | 'hash_mismatch' | 'truncated_tail'
+  first_failure?: AuditIntegrityFailure | null
+  trust_note: string
 }
 
 /* ==================== API Methods ==================== */
@@ -340,23 +445,45 @@ export const api = {
       request<Blob>(`/api/evidence/${id}/download`, { asBlob: true }),
     preview: (id: string) =>
       request<Blob>(`/api/evidence/${id}/preview`, { asBlob: true }),
+    examineDownload: (id: string, reason: string) =>
+      request<Blob>(`/api/evidence/${id}/examine-download`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+        asBlob: true,
+      }),
     getHash: (id: string) =>
       request<{ evidence_id: string; evidence_number: string; sha256_hash: string }>(`/api/evidence/${id}/hash`),
     verifyStored: (id: string) =>
       request<VerificationItem>(`/api/evidence/${id}/verify-stored`, { method: 'POST' }),
     verifyUpload: (id: string, file: File) => {
       const formData = new FormData()
-      formData.append('file', file)
+      formData.append('comparison_file', file)
       return request<VerificationItem>(`/api/evidence/${id}/verify-upload`, { method: 'POST', body: formData })
     },
     getVerificationHistory: (id: string) =>
       request<VerificationItem[]>(`/api/evidence/${id}/verification-history`),
+    initializeArchive: (id: string, localFile?: File) => {
+      const formData = new FormData()
+      if (localFile) formData.append('local_file', localFile)
+      return request<EvidenceItem>(`/api/evidence/${id}/initialize-archive`, { method: 'POST', body: formData })
+    },
+    recover: (id: string, method: 'protected_backup' | 'local_original', reason: string, localFile?: File) => {
+      const formData = new FormData()
+      formData.append('method', method)
+      formData.append('reason', reason)
+      if (localFile) formData.append('local_file', localFile)
+      return request<EvidenceRecoveryItem>(`/api/evidence/${id}/recover`, { method: 'POST', body: formData })
+    },
+    getRecoveryHistory: (id: string) =>
+      request<EvidenceRecoveryItem[]>(`/api/evidence/${id}/recovery-history`),
   },
 
   // Chain of Custody
   custody: {
     getEvidenceCustody: (evidenceId: string) =>
       request<CustodyTransferItem[]>(`/api/custody/evidence/${evidenceId}`),
+    getEligibleRecipients: (evidenceId: string) =>
+      request<CustodyRecipientItem[]>(`/api/custody/evidence/${evidenceId}/eligible-recipients`),
     getCaseCustody: (caseId: string) =>
       request<CustodyTransferItem[]>(`/api/custody/cases/${caseId}`),
     transfer: (data: {
@@ -404,6 +531,8 @@ export const api = {
       skip?: number
       limit?: number
     }) => request<{ total: number; items: AuditLogItem[] }>('/api/audit', { params }),
+    verify: (params?: { checkpoint_sequence?: number; checkpoint_hash?: string }) =>
+      request<AuditVerificationResult>('/api/audit/verify', { params }),
   },
 
   // Reports

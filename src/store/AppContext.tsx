@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { AuditEntry, Case, CaseStatus, CustodyRecord, Evidence, Note, Role, User, Verification } from '../lib/types'
+import type { AuditEntry, Case, CaseStatus, CustodyRecord, Evidence, EvidenceRecovery, Note, Role, User, Verification } from '../lib/types'
 import { checkUserChange } from '../lib/userRules'
 import { api, type CaseItem, type EvidenceItem } from '../services/api'
 import { supabase } from '../lib/supabase'
@@ -31,6 +31,7 @@ interface Ctx {
   evidence: Evidence[]
   custody: CustodyRecord[]
   verifications: Verification[]
+  recoveries: EvidenceRecovery[]
   notes: Note[]
   audit: AuditEntry[]
   me: User | null
@@ -49,17 +50,21 @@ interface Ctx {
   refreshAudit: () => Promise<void>
   refreshEvidenceCustody: (evidenceId: string) => Promise<void>
   refreshEvidenceVerifications: (evidenceId: string) => Promise<void>
+  refreshEvidenceRecoveries: (evidenceId: string) => Promise<void>
+  refreshCaseDetails: (caseId: string) => Promise<void>
   user: (id: string | null) => User | undefined
   userName: (id: string | null) => string
   canAccessCase: (caseId: string) => boolean
   visibleCases: Case[]
   visibleEvidence: Evidence[]
   visibleAudit: AuditEntry[]
-  createCase: (c: { case_number?: string; title: string; description: string; investigatorId?: string; status?: CaseStatus }) => Promise<Case>
+  createCase: (c: { case_number?: string; title: string; description: string; investigatorId?: string; investigatorIds?: string[]; status?: CaseStatus }) => Promise<Case>
   updateCase: (id: string, patch: Partial<Case>, detail?: string) => Promise<void>
   addNote: (caseId: string, content: string) => Promise<void>
   registerEvidence: (i: RegisterInput) => Promise<Evidence>
-  verifyEvidence: (evidenceId: string, method: Verification['method'], filename: string, calculatedHash: string) => Promise<Verification>
+  verifyEvidence: (evidenceId: string, method: Verification['method'], file?: File) => Promise<Verification>
+  initializeEvidenceArchive: (evidenceId: string, localFile?: File) => Promise<Evidence>
+  recoverEvidence: (evidenceId: string, method: 'protected_backup' | 'local_original', reason: string, localFile?: File) => Promise<EvidenceRecovery>
   getEvidenceFile: (evidenceId: string) => File | undefined
   logEvidenceAccess: (evidenceId: string, kind: 'viewed' | 'downloaded') => void
   transferPermission: (e: Evidence) => Perm
@@ -85,13 +90,24 @@ export const useApp = () => {
 let uid = 1
 
 function mapCaseItem(item: CaseItem): Case {
+  const assignedList = (item.assigned_investigators || []).map((a) => ({
+    investigator_id: a.investigator_id,
+    full_name: a.full_name,
+  }))
+  const invIds = assignedList.length
+    ? assignedList.map((a) => a.investigator_id)
+    : item.investigator_id
+    ? [item.investigator_id]
+    : []
   return {
     id: item.id,
     caseNumber: item.case_number,
     title: item.title,
     description: item.description || '',
     status: item.status as CaseStatus,
-    investigatorId: item.investigator_id ?? undefined,
+    investigatorId: invIds[0],
+    investigatorIds: invIds,
+    assignedInvestigators: assignedList,
     created: item.created_at,
     updated: item.updated_at,
   }
@@ -121,12 +137,23 @@ function mapEvidenceItem(res: EvidenceItem): Evidence {
     filename: res.original_filename,
     type: normalizeFileType(res.file_type),
     size: res.file_size ?? 0,
+    storagePath: res.storage_path,
+    activeStoragePath: res.active_storage_path ?? res.storage_path,
+    archiveStoragePath: res.archive_storage_path ?? null,
+    hasArchive: Boolean(res.has_archive ?? res.archive_storage_path),
+    isRecovered: Boolean(res.is_recovered ?? (res.active_storage_path && res.active_storage_path !== res.storage_path)),
     description,
     source,
     collectorId: res.collected_by,
+    collectorName: res.collected_by_name ?? null,
     collectedAt: res.collected_at,
     registeredAt: res.created_at,
+    registeredById: res.registered_by,
+    registeredByName: res.registered_by_name ?? null,
+    initialCustodianId: res.initial_custodian ?? null,
+    initialCustodianName: res.initial_custodian_name ?? null,
     custodianId: res.current_custodian,
+    custodianName: res.current_custodian_name ?? null,
     hash: res.sha256_hash,
   }
 }
@@ -137,6 +164,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [evidence, setEvidence] = useState<Evidence[]>([])
   const [custody, setCustody] = useState<CustodyRecord[]>([])
   const [verifications, setVerifications] = useState<Verification[]>([])
+  const [recoveries, setRecoveries] = useState<EvidenceRecovery[]>([])
   const [notes, setNotes] = useState<Note[]>([])
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [files] = useState<Record<string, File>>({})
@@ -230,7 +258,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshAudit = useCallback(async () => {
-    if (!me || me.role !== 'admin') return
+    if (!me) return
     try {
       const res = await api.audit.list({ limit: 200 })
       const mapped: AuditEntry[] = (res.items || []).map((a) => {
@@ -247,6 +275,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           recordId: a.entity_id || '—',
           details: detailText,
           rawDetails: a.details || {},
+          resolvedUsers: a.resolved_users || {},
         }
       })
       setAudit(mapped)
@@ -254,6 +283,53 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // Ignore if not admin
     }
   }, [me])
+
+  const refreshCaseDetails = useCallback(async (caseId: string) => {
+    try {
+      const [caseNotes, caseCustody] = await Promise.all([
+        api.cases.getNotes(caseId).catch(() => null),
+        api.custody.getCaseCustody(caseId).catch(() => null),
+      ])
+      if (caseNotes) {
+        const mappedNotes: Note[] = caseNotes.map((n) => ({
+          id: n.id,
+          caseId: n.case_id,
+          authorId: n.author_name || n.author_id,
+          at: n.created_at,
+          content: n.content,
+        }))
+        setNotes((prev) => [
+          ...prev.filter((n) => n.caseId !== caseId),
+          ...mappedNotes,
+        ])
+      }
+      if (caseCustody) {
+        const mappedCustody: CustodyRecord[] = caseCustody.map((r) => ({
+          id: r.id,
+          evidenceId: r.evidence_id,
+          evidenceNumber: r.evidence_number ?? undefined,
+          eventType: r.event_type === 'INITIAL_CUSTODY' ? 'INITIAL_CUSTODY' : 'TRANSFER',
+          fromId: r.from_custodian ?? null,
+          fromName: r.from_custodian_name ?? null,
+          toId: r.to_custodian,
+          toName: r.to_custodian_name ?? null,
+          at: r.transferred_at,
+          collectedAt: r.collected_at ?? null,
+          collectorId: r.collected_by ?? null,
+          collectorName: r.collected_by_name ?? null,
+          reason: r.transfer_reason,
+          remarks: '',
+        }))
+        const fetchedIds = new Set(mappedCustody.map((c) => c.evidenceId))
+        setCustody((prev) => [
+          ...prev.filter((c) => !fetchedIds.has(c.evidenceId)),
+          ...mappedCustody,
+        ])
+      }
+    } catch {
+      // Keep existing state on error
+    }
+  }, [])
 
   const readMfaStatus = useCallback(async (): Promise<{ level: 'aal1' | 'aal2'; hasVerified: boolean }> => {
     try {
@@ -353,9 +429,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshCases()
       refreshUsers()
       refreshEvidence()
-      if (me.role === 'admin') {
-        refreshAudit()
-      }
+      refreshAudit()
     }
   }, [me, aal, refreshCases, refreshUsers, refreshEvidence, refreshAudit])
 
@@ -455,7 +529,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setUsers([])
   }
 
-  const createCase = async (c: { case_number?: string; title: string; description: string; investigatorId?: string; status?: CaseStatus }): Promise<Case> => {
+  const createCase = async (c: { case_number?: string; title: string; description: string; investigatorId?: string; investigatorIds?: string[]; status?: CaseStatus }): Promise<Case> => {
     const maxCaseNum = cases.reduce((max, item) => {
       const match = (item.caseNumber || '').match(/^CASE-(\d+)$/i)
       return match ? Math.max(max, parseInt(match[1], 10)) : max
@@ -467,20 +541,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
       description: c.description,
     })
 
-    let assignedId: string | undefined
-    if (c.investigatorId) {
+    const targetIds = Array.from(
+      new Set(
+        c.investigatorIds && c.investigatorIds.length > 0
+          ? c.investigatorIds
+          : c.investigatorId
+          ? [c.investigatorId]
+          : [],
+      ),
+    )
+    const assignedIds: string[] = []
+    for (const invId of targetIds) {
       try {
-        await api.cases.assignInvestigator(created.id, c.investigatorId)
-        assignedId = c.investigatorId
+        await api.cases.assignInvestigator(created.id, invId)
+        assignedIds.push(invId)
       } catch (err: any) {
         console.warn('Investigator assignment failed:', err)
-        toast(err?.detail || err?.message || 'Case created, but investigator assignment failed', 'error')
+        toast(err?.detail || err?.message || 'Case created, but an investigator assignment failed', 'error')
       }
     }
 
-    const formatted = { ...mapCaseItem(created), investigatorId: assignedId }
-    setCases((prev) => [formatted, ...prev])
-    await refreshAudit()
+    const formatted = {
+      ...mapCaseItem(created),
+      investigatorId: assignedIds[0],
+      investigatorIds: assignedIds,
+    }
+    await Promise.all([refreshCases(), refreshAudit()])
     return formatted
   }
 
@@ -498,7 +584,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
         await api.cases.updateStatus(id, normStatus)
       }
     }
-    if (patch.investigatorId !== undefined && patch.investigatorId !== existing?.investigatorId) {
+    if (patch.investigatorIds !== undefined) {
+      const prevIds = new Set(existing?.investigatorIds ?? (existing?.investigatorId ? [existing.investigatorId] : []))
+      const nextIds = new Set(patch.investigatorIds)
+      for (const oldId of prevIds) {
+        if (!nextIds.has(oldId)) {
+          await api.cases.unassignInvestigator(id, oldId)
+        }
+      }
+      for (const newId of nextIds) {
+        if (!prevIds.has(newId)) {
+          await api.cases.assignInvestigator(id, newId)
+        }
+      }
+    } else if (patch.investigatorId !== undefined && patch.investigatorId !== existing?.investigatorId) {
       if (existing?.investigatorId) {
         await api.cases.unassignInvestigator(id, existing.investigatorId).catch(() => {})
       }
@@ -522,6 +621,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         content: note.content,
       },
     ])
+    await Promise.all([refreshCases(), refreshAudit()])
   }
 
   const registerEvidence = async (i: RegisterInput): Promise<Evidence> => {
@@ -543,24 +643,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const res = await api.evidence.register(formData)
     const ev = mapEvidenceItem(res)
     setEvidence((l) => [ev, ...l])
-    await refreshAudit()
+    await Promise.all([refreshCases(), refreshAudit()])
     return ev
   }
 
-  const verifyEvidence = async (evidenceId: string, method: Verification['method'], filename: string, calculatedHash: string): Promise<Verification> => {
-    const res = await api.evidence.verifyStored(evidenceId)
+  const verifyEvidence = async (evidenceId: string, method: Verification['method'], file?: File): Promise<Verification> => {
+    const res =
+      method === 'Uploaded File'
+        ? await (() => {
+            if (!file) throw new Error('A comparison file is required for uploaded-file verification.')
+            return api.evidence.verifyUpload(evidenceId, file)
+          })()
+        : await api.evidence.verifyStored(evidenceId)
+
     const v: Verification = {
       id: res.id,
       evidenceId: res.evidence_id,
       at: res.verified_at,
       userId: res.verified_by,
-      registeredHash: res.expected_hash,
-      comparisonHash: res.calculated_hash,
-      filename,
-      method,
-      result: res.is_valid ? 'Match' : 'Mismatch',
+      registeredHash: res.registered_hash,
+      comparisonHash: res.computed_hash,
+      filename: file?.name ?? '',
+      method: res.verification_method === 'uploaded_file' ? 'Uploaded File' : 'Stored File',
+      result: res.is_match ? 'Match' : 'Mismatch',
     }
-    setVerifications((l) => [v, ...l])
+    setVerifications((l) => [v, ...l.filter((item) => item.id !== v.id)])
+    void refreshAudit()
     return v
   }
 
@@ -576,11 +684,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const mapped: CustodyRecord[] = (transfers || []).map((t) => ({
         id: t.id,
         evidenceId: t.evidence_id,
+        eventType: t.event_type ?? (t.from_custodian ? 'TRANSFER' : 'INITIAL_CUSTODY'),
         fromId: t.from_custodian,
+        fromName: t.from_custodian_name ?? null,
         toId: t.to_custodian,
+        toName: t.to_custodian_name ?? null,
         at: t.transferred_at,
+        collectedAt: t.collected_at ?? null,
+        collectorId: t.collected_by ?? null,
+        collectorName: t.collected_by_name ?? null,
         reason: t.transfer_reason,
-        remarks: t.transferred_by_name ? `Authorized by ${t.transferred_by_name}` : '',
+        remarks:
+          t.event_type === 'INITIAL_CUSTODY' || !t.from_custodian
+            ? t.transferred_by_name
+              ? `Registered by ${t.transferred_by_name}`
+              : ''
+            : t.transferred_by_name
+            ? `Authorized by ${t.transferred_by_name}`
+            : '',
       }))
       setCustody((prev) => [...prev.filter((c) => c.evidenceId !== evidenceId), ...mapped])
     } catch {
@@ -599,7 +720,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         registeredHash: v.registered_hash ?? v.expected_hash ?? '',
         comparisonHash: v.computed_hash ?? v.calculated_hash ?? '',
         filename: '',
-        method: v.verification_method === 'upload' ? 'Uploaded File' : 'Stored File',
+        method: v.verification_method === 'uploaded_file' || v.verification_method === 'upload' ? 'Uploaded File' : 'Stored File',
         result: v.is_match ?? v.is_valid ? 'Match' : 'Mismatch',
       }))
       setVerifications((prev) => [...prev.filter((v) => v.evidenceId !== evidenceId), ...mapped])
@@ -608,24 +729,108 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const refreshEvidenceRecoveries = useCallback(async (evidenceId: string) => {
+    try {
+      const items = await api.evidence.getRecoveryHistory(evidenceId)
+      const mapped: EvidenceRecovery[] = (items || []).map((r) => ({
+        id: r.id,
+        evidenceId: r.evidence_id,
+        method: r.recovery_method,
+        reason: r.recovery_reason,
+        registeredHash: r.registered_sha256,
+        recoveredHash: r.recovered_sha256,
+        previousStoragePath: r.previous_storage_path,
+        newStoragePath: r.new_storage_path,
+        preservedAlteredPath: r.preserved_altered_path,
+        alteredHash: r.altered_sha256,
+        previousObjectStatus: r.previous_object_status,
+        recoveredBy: r.recovered_by,
+        recoveredByName: r.recovered_by_name,
+        recoveredAt: r.recovered_at,
+      }))
+      setRecoveries((prev) => [...prev.filter((r) => r.evidenceId !== evidenceId), ...mapped])
+    } catch {
+      // Ignore
+    }
+  }, [])
+
+  const initializeEvidenceArchive = async (evidenceId: string, localFile?: File): Promise<Evidence> => {
+    const res = await api.evidence.initializeArchive(evidenceId, localFile)
+    const updated = mapEvidenceItem(res)
+    setEvidence((prev) => prev.map((item) => (item.id === evidenceId ? updated : item)))
+    void refreshAudit()
+    return updated
+  }
+
+  const recoverEvidence = async (
+    evidenceId: string,
+    method: 'protected_backup' | 'local_original',
+    reason: string,
+    localFile?: File,
+  ): Promise<EvidenceRecovery> => {
+    const res = await api.evidence.recover(evidenceId, method, reason, localFile)
+    const mapped: EvidenceRecovery = {
+      id: res.id,
+      evidenceId: res.evidence_id,
+      method: res.recovery_method,
+      reason: res.recovery_reason,
+      registeredHash: res.registered_sha256,
+      recoveredHash: res.recovered_sha256,
+      previousStoragePath: res.previous_storage_path,
+      newStoragePath: res.new_storage_path,
+      preservedAlteredPath: res.preserved_altered_path,
+      alteredHash: res.altered_sha256,
+      previousObjectStatus: res.previous_object_status,
+      recoveredBy: res.recovered_by,
+      recoveredByName: res.recovered_by_name,
+      recoveredAt: res.recovered_at,
+    }
+    setRecoveries((prev) => [mapped, ...prev.filter((r) => r.id !== mapped.id)])
+    setEvidence((prev) =>
+      prev.map((item) =>
+        item.id === evidenceId
+          ? {
+              ...item,
+              activeStoragePath: res.new_storage_path,
+              hasArchive: res.has_archive,
+              isRecovered: res.is_recovered,
+            }
+          : item,
+      ),
+    )
+    await refreshEvidence()
+    await refreshEvidenceVerifications(evidenceId)
+    void refreshAudit()
+    return mapped
+  }
+
   const transferPermission = (e: Evidence): Perm => {
     if (!me) return { ok: false, reason: 'Not signed in.' }
     if (!canAccessCase(e.caseId)) return { ok: false, reason: 'You do not have access to this case.' }
+    const linkedCase = cases.find((c) => c.id === e.caseId)
+    if (linkedCase && linkedCase.status.toLowerCase() === 'closed') {
+      return { ok: false, reason: 'Case is closed. Reopen the case before transferring custody.' }
+    }
+    if (isAdmin) return { ok: true, reason: '' }
     if (e.custodianId === me.id) return { ok: true, reason: '' }
-    const cust = user(e.custodianId)
-    const custodianName = cust?.name || userName(e.custodianId)
-    if (isAdmin && cust?.status === 'Inactive') return { ok: true, reason: '' }
-    if (isAdmin) return { ok: false, reason: `Administrators may transfer only evidence they hold or evidence held by an inactive account. Current custodian: ${custodianName}.` }
+    const custodianName = e.custodianName || userName(e.custodianId)
     return { ok: false, reason: `Only the current custodian (${custodianName}) can transfer this evidence.` }
   }
 
   const transferCustody = async (evidenceId: string, toId: string, reason: string, remarks: string): Promise<void> => {
-    await api.custody.transfer({
+    const res = await api.custody.transfer({
       evidence_id: evidenceId,
       to_custodian: toId,
       transfer_reason: remarks.trim() ? `${reason.trim()} — ${remarks.trim()}` : reason.trim(),
     })
-    setEvidence((l) => l.map((e) => (e.id === evidenceId ? { ...e, custodianId: toId } : e)))
+    setEvidence((l) =>
+      l.map((e) =>
+        e.id === evidenceId
+          ? { ...e, custodianId: toId, custodianName: res.to_custodian_name ?? e.custodianName }
+          : e,
+      ),
+    )
+    await refreshEvidence()
     await refreshEvidenceCustody(evidenceId)
     await refreshAudit()
   }
@@ -703,6 +908,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     evidence,
     custody,
     verifications,
+    recoveries,
     notes,
     audit,
     me,
@@ -721,6 +927,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     refreshAudit,
     refreshEvidenceCustody,
     refreshEvidenceVerifications,
+    refreshEvidenceRecoveries,
+    refreshCaseDetails,
     user,
     userName,
     canAccessCase,
@@ -732,6 +940,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     addNote,
     registerEvidence,
     verifyEvidence,
+    initializeEvidenceArchive,
+    recoverEvidence,
     getEvidenceFile,
     logEvidenceAccess,
     transferPermission,

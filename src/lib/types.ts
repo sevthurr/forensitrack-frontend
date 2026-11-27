@@ -18,6 +18,7 @@ export interface Case {
   title: string
   description: string
   investigatorId?: string
+  investigatorIds?: string[]
   status: CaseStatus
   created: string
   updated: string
@@ -32,23 +33,42 @@ export interface Evidence {
   filename: string
   type: FileType
   size: number
+  storagePath?: string
+  activeStoragePath?: string
+  archiveStoragePath?: string | null
+  hasArchive?: boolean
+  isRecovered?: boolean
   description: string
   source: string
   evidenceNumber?: string
   collectorId: string
+  collectorName?: string | null
   collectedAt: string
   registeredAt: string
+  registeredById?: string
+  registeredByName?: string | null
+  initialCustodianId?: string | null
+  initialCustodianName?: string | null
   custodianId: string
+  custodianName?: string | null
   hash: string
 }
 export interface CustodyRecord {
   id: string
   evidenceId: string
+  evidenceNumber?: string
+  eventType?: 'INITIAL_CUSTODY' | 'TRANSFER' | string
   fromId: string | null
+  fromName?: string | null
   toId: string
+  toName?: string | null
   at: string
+  collectedAt?: string | null
+  collectorId?: string | null
+  collectorName?: string | null
   reason: string
   remarks: string
+  isLegacyFallback?: boolean
 }
 export interface Verification {
   id: string
@@ -60,6 +80,22 @@ export interface Verification {
   filename: string
   method: 'Stored File' | 'Uploaded File'
   result: 'Match' | 'Mismatch'
+}
+export interface EvidenceRecovery {
+  id: string
+  evidenceId: string
+  method: 'protected_backup' | 'local_original'
+  reason: string
+  registeredHash: string
+  recoveredHash: string
+  previousStoragePath: string
+  newStoragePath: string
+  preservedAlteredPath?: string | null
+  alteredHash?: string | null
+  previousObjectStatus: string
+  recoveredBy: string
+  recoveredByName?: string | null
+  recoveredAt: string
 }
 export interface Note {
   id: string
@@ -78,4 +114,5 @@ export interface AuditEntry {
   caseId?: string
   details: string
   rawDetails?: Record<string, any>
+  resolvedUsers?: Record<string, string>
 }

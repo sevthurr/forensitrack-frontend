@@ -81,7 +81,7 @@ export default function EvidenceList() {
           { key: 'f', header: 'Filename', cell: (e) => <span className="block max-w-[220px] truncate font-medium">{e.filename}</span> },
           { key: 'c', header: 'Case ID', hide: 'sm', cell: (e) => <Mono>{caseMap.get(e.caseId)?.caseNumber || e.caseId}</Mono> },
           { key: 't', header: 'File Type', hide: 'lg', cell: (e) => e.type },
-          { key: 'o', header: 'Collector', hide: 'xl', cell: (e) => userName(e.collectorId) },
+          { key: 'o', header: 'Collector', hide: 'xl', cell: (e) => e.collectorName || userName(e.collectorId) },
           { key: 'd', header: 'Registered', hide: 'md', cell: (e) => <Mono>{fmtD(e.registeredAt)}</Mono> },
         ]}
       />

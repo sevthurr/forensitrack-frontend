@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router'
+import { Link, NavLink, Navigate, Outlet, useNavigate } from 'react-router'
 import { ChevronDown, CircleUser, FolderOpen, LayoutDashboard, LogOut, Menu, Package, PanelLeftClose, PanelLeftOpen, ScrollText, ShieldCheck, Users, X } from 'lucide-react'
 import { useApp } from '../store/AppContext'
 import { Badge, Logo } from './ui'
@@ -36,7 +36,6 @@ export function RequireAdmin() {
 export function Layout() {
   const { me, aal, hasVerifiedMfa, isAdmin, logout, userName, loadingAuth } = useApp()
   const nav = useNavigate()
-  const loc = useLocation()
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const [menu, setMenu] = useState(false)
@@ -73,30 +72,15 @@ export function Layout() {
         { to: '/verify', label: 'Verify Evidence', icon: ShieldCheck },
       ],
     },
-    ...(isAdmin
-      ? [
-          {
-            label: 'Oversight',
-            items: [{ to: '/audit-logs', label: 'Audit Logs', icon: ScrollText }],
-          },
-        ]
-      : []),
+    {
+      label: isAdmin ? 'Oversight' : 'Activity',
+      items: [{ to: '/audit-logs', label: isAdmin ? 'Audit Logs' : 'My Activity Logs', icon: ScrollText }],
+    },
     {
       label: 'Account',
       items: [...(isAdmin ? [{ to: '/users', label: 'User Management', icon: Users }] : []), { to: '/profile', label: 'My Profile', icon: CircleUser }],
     },
   ]
-
-  const flat = groups.flatMap((g) => g.items)
-  const segs = loc.pathname.split('/').filter(Boolean)
-  const base = flat.find((i) => i.to === '/' + segs[0])
-  const crumbs: { label: string; to?: string }[] = []
-  if (segs.length === 0) crumbs.push({ label: 'Dashboard' })
-  else {
-    crumbs.push({ label: base?.label ?? 'Page', to: segs.length > 1 ? base?.to : undefined })
-    if (segs[1]) crumbs.push({ label: segs[1] })
-  }
-  const title = crumbs[crumbs.length - 1].label
 
   const handleLogout = async () => {
     setMenu(false)
@@ -143,18 +127,7 @@ export function Layout() {
           <button className="hidden lg:grid h-9 w-9 place-items-center rounded-lg text-mute hover:bg-panel hover:text-ink" onClick={() => setCollapsed(!collapsed)} aria-label="Toggle sidebar">
             {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
           </button>
-          <div className="min-w-0 flex-1">
-            <nav className="hidden sm:flex items-center gap-1.5 text-xs text-mute">
-              {crumbs.length > 1 && crumbs.slice(0, -1).map((c) => (
-                <span key={c.label} className="flex items-center gap-1.5">
-                  {c.to ? <Link to={c.to} className="hover:text-gold">{c.label}</Link> : c.label}
-                  <span>/</span>
-                </span>
-              ))}
-              {crumbs.length === 1 && <span>ForensiTrack</span>}
-            </nav>
-            <h1 className="font-display text-lg truncate tracking-wide">{title}</h1>
-          </div>
+          <div className="flex-1" />
           <div className="relative">
             <button onClick={() => setMenu(!menu)} className="flex items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-panel">
               <span className="h-8 w-8 rounded-full bg-gold/15 border border-gold/40 text-gold grid place-items-center text-xs font-semibold">{initials(me.name)}</span>
