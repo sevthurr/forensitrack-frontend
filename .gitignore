@@ -3,8 +3,12 @@ dist/
 build/
 .cache/
 .env
+.env.*
 .env.local
 .env.*.local
+!.env.example
+*.pem
+*.key
 .vite/
 vite.config.*.timestamp-*
 *.tsbuildinfo
