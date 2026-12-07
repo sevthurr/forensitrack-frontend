@@ -66,12 +66,53 @@ export default function Dashboard() {
     ]
   }, [stats])
 
+const categorizeFileType = (raw?: string | null): string => {
+  if (!raw) return 'Others'
+  const lower = raw.toLowerCase().trim()
+  if (!lower) return 'Others'
+  if (lower.startsWith('image/') || lower === 'image') return 'Image'
+  if (lower.startsWith('video/') || lower === 'video') return 'Video'
+  if (lower.startsWith('audio/') || lower === 'audio') return 'Audio'
+  if (lower.includes('spreadsheet') || lower.includes('excel') || lower === 'text/csv') return 'Spreadsheet'
+  if (
+    lower.includes('pdf') ||
+    lower.startsWith('text/') ||
+    lower.includes('word') ||
+    lower.includes('presentation') ||
+    lower.includes('powerpoint') ||
+    lower.includes('document') ||
+    lower.includes('officedocument')
+  ) {
+    return 'Document'
+  }
+  if (
+    lower.includes('zip') ||
+    lower.includes('tar') ||
+    lower.includes('gzip') ||
+    lower.includes('rar') ||
+    lower.includes('7z') ||
+    lower.includes('archive') ||
+    lower.includes('compressed')
+  ) {
+    return 'Archive'
+  }
+  return 'Others'
+}
+
   const typeData = useMemo(() => {
     if (!stats || !stats.evidence_by_type) return []
-    return stats.evidence_by_type.map((t) => ({
-      name: t.file_type || 'Other',
-      value: t.count,
-    }))
+    const grouped = new Map<string, number>()
+    for (const t of stats.evidence_by_type) {
+      const category = categorizeFileType(t.file_type)
+      grouped.set(category, (grouped.get(category) || 0) + t.count)
+    }
+    return Array.from(grouped.entries())
+      .map(([name, value]) => ({ name, value }))
+      .sort((a, b) => {
+        if (a.name === 'Others') return 1
+        if (b.name === 'Others') return -1
+        return b.value - a.value
+      })
   }, [stats])
 
   const tip = { background: '#1F1F1F', border: '1px solid #2E2E2E', borderRadius: 8, color: '#F5F5F5', fontSize: 12 }
@@ -206,10 +247,10 @@ export default function Dashboard() {
           {!isInitialLoading && typeData.length > 0 && (
             <ul className="grid grid-cols-2 gap-x-4 gap-y-1.5 mt-3 text-xs">
               {typeData.map((d, i) => (
-                <li key={d.name} className="flex items-center gap-2 text-mute">
-                  <span className="h-2.5 w-2.5 rounded-sm" style={{ background: pieColors[i % pieColors.length] }} />
-                  {d.name}
-                  <span className="ml-auto font-mono text-ink">{d.value}</span>
+                <li key={d.name} className="flex items-center gap-2 min-w-0 text-mute" title={d.name}>
+                  <span className="h-2.5 w-2.5 shrink-0 rounded-sm" style={{ background: pieColors[i % pieColors.length] }} />
+                  <span className="truncate">{d.name}</span>
+                  <span className="ml-auto shrink-0 font-mono text-ink">{d.value}</span>
                 </li>
               ))}
             </ul>
