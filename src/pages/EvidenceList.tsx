@@ -2,18 +2,31 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { FilePlus2 } from 'lucide-react'
 import { useApp } from '../store/AppContext'
+import { getLastServerTime } from '../services/api'
 import { Button, DataTable, FilterSelect, LinkCell, PageHeader, SearchInput, Mono } from '../components/ui'
 import { RegisterEvidenceModal } from '../components/EvidenceModals'
 import { fmtD } from '../lib/utils'
 
 export default function EvidenceList() {
-  const { visibleEvidence, visibleCases, userName, loadingEvidence } = useApp()
+  const { visibleEvidence, visibleCases, userName, loadingEvidence, refreshEvidence, notifications, refreshNotifications, markNotificationRead } = useApp()
   const nav = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const [q, setQ] = useState(searchParams.get('q') || '')
   const [caseId, setCaseId] = useState(searchParams.get('caseId') || '')
   const [type, setType] = useState(searchParams.get('type') || '')
   const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void (async () => {
+      const ok = await refreshEvidence()
+      const watermark = getLastServerTime()
+      if (active && ok) void markNotificationRead('evidence', undefined, undefined, watermark)
+    })()
+    return () => {
+      active = false
+    }
+  }, [refreshEvidence, markNotificationRead])
 
   useEffect(() => {
     setQ(searchParams.get('q') || '')
@@ -77,7 +90,25 @@ export default function EvidenceList() {
         rowKey={(e) => e.id}
         onRowClick={(e) => nav(`/evidence/${e.id}`)}
         columns={[
-          { key: 'id', header: 'Evidence ID', cell: (e) => <LinkCell to={`/evidence/${e.id}`}>{e.evidenceNumber || e.id}</LinkCell> },
+          {
+            key: 'id',
+            header: 'Evidence ID',
+            cell: (e) => {
+              const hasUnread = notifications.unreadEvidence.includes(e.id)
+              return (
+                <span className="inline-flex items-center gap-2">
+                  <LinkCell to={`/evidence/${e.id}`}>{e.evidenceNumber || e.id}</LinkCell>
+                  {hasUnread && (
+                    <span
+                      aria-label="Unread evidence updates"
+                      title="Unread updates"
+                      className="h-2 w-2 rounded-full bg-gold shrink-0"
+                    />
+                  )}
+                </span>
+              )
+            },
+          },
           { key: 'f', header: 'Filename', cell: (e) => <span className="block max-w-[220px] truncate font-medium">{e.filename}</span> },
           { key: 'c', header: 'Case ID', hide: 'sm', cell: (e) => <Mono>{caseMap.get(e.caseId)?.caseNumber || e.caseId}</Mono> },
           { key: 't', header: 'File Type', hide: 'lg', cell: (e) => e.type },

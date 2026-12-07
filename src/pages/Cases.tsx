@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router'
-import { Check, ChevronDown, Loader2, Plus, RefreshCw, Search, X } from 'lucide-react'
+import { AlertTriangle, Archive, Check, ChevronDown, FileArchive, Loader2, Plus, RefreshCw, Search, X } from 'lucide-react'
 import { useApp } from '../store/AppContext'
+import { api, getLastServerTime, type CaseItem } from '../services/api'
 import { Button, DataTable, Field, FilterSelect, Input, LinkCell, Modal, ModalActions, PageHeader, SearchInput, StatusBadge, Textarea, Mono } from '../components/ui'
 import { cn, fmtD } from '../lib/utils'
 import type { Case, CaseStatus } from '../lib/types'
@@ -57,9 +58,22 @@ export function CaseForm({
     return counts
   }, [cases])
 
-  const [caseNumber] = useState(
-    initial?.caseNumber || `FT-${new Date().getFullYear()}-${String(cases.length + 1).padStart(3, '0')}`
-  )
+  const [caseNumber, setCaseNumber] = useState(initial?.caseNumber || '')
+  useEffect(() => {
+    if (initial || !adminFields) return
+    let active = true
+    api.cases
+      .getNextNumber()
+      .then((res) => {
+        if (active && res?.next_case_number) {
+          setCaseNumber(res.next_case_number)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [initial, adminFields])
   const [title, setTitle] = useState(initial?.title ?? '')
   const [description, setDescription] = useState(initial?.description ?? '')
   const [investigatorIds, setInvIds] = useState<string[]>(initialInvIds)
@@ -90,7 +104,7 @@ export function CaseForm({
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
     const er: Record<string, string> = {}
-    if (!caseNumber.trim()) er.caseNumber = 'Case number is required'
+    if (initial && !caseNumber.trim()) er.caseNumber = 'Case number is required'
     if (!title.trim()) er.title = 'Case title is required'
     if (!description.trim()) er.description = 'Description is required'
     setErrors(er)
@@ -99,7 +113,7 @@ export function CaseForm({
     try {
       setSubmitting(true)
       await onSubmit({
-        case_number: caseNumber.trim(),
+        case_number: initial ? caseNumber.trim() : undefined,
         title: title.trim(),
         description: description.trim(),
         investigatorId: investigatorIds[0] || undefined,
@@ -124,7 +138,7 @@ export function CaseForm({
       {adminFields && (
         <Field label="Case Number" error={errors.caseNumber}>
           <Input
-            value={caseNumber}
+            value={caseNumber || 'Auto-assigned on create'}
             maxLength={50}
             readOnly
             disabled
@@ -271,21 +285,105 @@ export function CaseForm({
 }
 
 export default function Cases() {
-  const { isAdmin, visibleCases, loadingCases, refreshCases, createCase, toast } = useApp()
+  const { isAdmin, visibleCases, loadingCases, refreshCases, refreshAudit, notifications, refreshNotifications, markNotificationRead, createCase, toast } = useApp()
   const nav = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const statusParam = searchParams.get('status') || ''
   const qParam = searchParams.get('q') || ''
+  const viewParam: 'active' | 'archived' = searchParams.get('view') === 'archived' ? 'archived' : 'active'
 
+  const [archiveView, setArchiveView] = useState<'active' | 'archived'>(viewParam)
+  const [archivedCases, setArchivedCases] = useState<Case[]>([])
+  const [loadingArchived, setLoadingArchived] = useState(false)
   const [q, setQ] = useState(qParam)
   const [status, setStatus] = useState(statusParam)
   const [open, setOpen] = useState(false)
+  const [bulkOpen, setBulkOpen] = useState(false)
+  const [bulkScope, setBulkScope] = useState<'all' | 'selected'>('all')
+  const [bulkFormat, setBulkFormat] = useState<'pdf' | 'zip'>('pdf')
+  const [bulkIncludeArchived, setBulkIncludeArchived] = useState(false)
+  const [bulkSelectedIds, setBulkSelectedIds] = useState<Set<string>>(() => new Set())
+  const [bulkCaseSearch, setBulkCaseSearch] = useState('')
+  const [bulkAllCases, setBulkAllCases] = useState<Case[]>([])
+  const [loadingBulkCases, setLoadingBulkCases] = useState(false)
+  const [bulkLoading, setBulkLoading] = useState(false)
+  const [bulkError, setBulkError] = useState<string | null>(null)
 
   // Sync state if search params change externally (e.g. navigation)
   useEffect(() => {
     setStatus(searchParams.get('status') || '')
     setQ(searchParams.get('q') || '')
+    setArchiveView(searchParams.get('view') === 'archived' ? 'archived' : 'active')
   }, [searchParams])
+
+  const loadArchivedCases = useCallback(async (): Promise<boolean> => {
+    try {
+      setLoadingArchived(true)
+      const res = await api.cases.list({ archive_filter: 'archived', limit: 100 })
+      const mapped: Case[] = (res.items || []).map((item: CaseItem) => {
+        const assignedList = item.assigned_investigators || []
+        const invIds = assignedList.length > 0
+          ? assignedList.map((a) => a.investigator_id)
+          : item.investigator_id
+          ? [item.investigator_id]
+          : []
+        return {
+          id: item.id,
+          caseNumber: item.case_number,
+          title: item.title,
+          description: item.description || '',
+          status: item.status as CaseStatus,
+          archivedAt: item.archived_at ?? null,
+          archivedBy: item.archived_by ?? null,
+          archivedByName: item.archived_by_name ?? null,
+          archiveReason: item.archive_reason ?? null,
+          archiveIntegritySummary: item.archive_integrity_summary ?? null,
+          investigatorId: invIds[0],
+          investigatorIds: invIds,
+          assignedInvestigators: assignedList,
+          created: item.created_at,
+          updated: item.updated_at,
+        }
+      })
+      setArchivedCases(mapped)
+      return true
+    } catch (err: any) {
+      toast(err?.detail || err?.message || 'Failed to retrieve archived cases', 'error')
+      return false
+    } finally {
+      setLoadingArchived(false)
+    }
+  }, [toast])
+
+  useEffect(() => {
+    let active = true
+    const load = archiveView === 'archived' ? loadArchivedCases : () => refreshCases('active')
+    void (async () => {
+      const ok = await load()
+      const watermark = getLastServerTime()
+      if (active && ok) void markNotificationRead('cases', undefined, undefined, watermark)
+    })()
+    return () => {
+      active = false
+    }
+  }, [archiveView, refreshCases, loadArchivedCases, markNotificationRead])
+
+  const handleViewChange = (nextView: 'active' | 'archived') => {
+    setArchiveView(nextView)
+    if (nextView === 'archived') {
+      setStatus('')
+    }
+    setSearchParams((prev) => {
+      const p = new URLSearchParams(prev)
+      if (nextView === 'archived') {
+        p.set('view', 'archived')
+        p.delete('status')
+      } else {
+        p.delete('view')
+      }
+      return p
+    }, { replace: true })
+  }
 
   const handleStatusChange = (newStatus: string) => {
     setStatus(newStatus)
@@ -307,14 +405,16 @@ export default function Cases() {
     }, { replace: true })
   }
 
+  const sourceCases = archiveView === 'archived' ? archivedCases : visibleCases
   const rows = useMemo(() => {
-    return visibleCases
+    return sourceCases
       .filter((c) => {
-        const matchesStatus = !status
-          ? true
-          : status === 'open_all'
-          ? (c.status.toLowerCase() === 'open' || c.status.toLowerCase() === 'in_progress')
-          : c.status.toLowerCase() === status.toLowerCase()
+        const matchesStatus =
+          archiveView === 'archived' || !status
+            ? true
+            : status === 'open_all'
+            ? c.status.toLowerCase() === 'open' || c.status.toLowerCase() === 'in_progress'
+            : c.status.toLowerCase() === status.toLowerCase()
         const query = q.toLowerCase()
         const matchesQuery =
           !q ||
@@ -324,7 +424,92 @@ export default function Cases() {
         return matchesStatus && matchesQuery
       })
       .sort((a, b) => b.created.localeCompare(a.created))
-  }, [visibleCases, q, status])
+  }, [sourceCases, q, status, archiveView])
+
+  const loadBulkCaseOptions = useCallback(async () => {
+    try {
+      setLoadingBulkCases(true)
+      const res = await api.cases.list({ archive_filter: 'all', limit: 100 })
+      const mapped: Case[] = (res.items || []).map((item: CaseItem) => ({
+        id: item.id,
+        caseNumber: item.case_number,
+        title: item.title,
+        description: item.description || '',
+        status: item.status as CaseStatus,
+        archivedAt: item.archived_at ?? null,
+        archivedBy: item.archived_by ?? null,
+        created: item.created_at,
+        updated: item.updated_at,
+      }))
+      setBulkAllCases(mapped)
+    } catch {
+      setBulkAllCases(visibleCases)
+    } finally {
+      setLoadingBulkCases(false)
+    }
+  }, [visibleCases])
+
+  const eligibleBulkCases = useMemo(() => {
+    const qLower = bulkCaseSearch.trim().toLowerCase()
+    return bulkAllCases.filter((c) => {
+      if (!bulkIncludeArchived && c.archivedAt) return false
+      if (!qLower) return true
+      return (
+        (c.caseNumber || '').toLowerCase().includes(qLower) ||
+        c.title.toLowerCase().includes(qLower)
+      )
+    })
+  }, [bulkAllCases, bulkIncludeArchived, bulkCaseSearch])
+
+  const toggleBulkCase = (id: string) => {
+    setBulkSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+    setBulkError(null)
+  }
+
+  const handleBulkGenerate = async () => {
+    if (bulkScope === 'selected' && bulkSelectedIds.size === 0) {
+      setBulkError('Select at least one case to generate reports.')
+      return
+    }
+    setBulkLoading(true)
+    setBulkError(null)
+    try {
+      const blob = await api.reports.getBulkCasesReport({
+        scope: bulkScope,
+        case_ids: bulkScope === 'selected' ? Array.from(bulkSelectedIds) : [],
+        include_archived: bulkIncludeArchived,
+        status:
+          bulkScope === 'all' && archiveView === 'active' && status && status !== 'open_all'
+            ? (status as 'open' | 'in_progress' | 'closed')
+            : null,
+        output_format: bulkFormat,
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      const todayStamp = new Date().toISOString().slice(0, 10)
+      a.href = url
+      a.download =
+        bulkFormat === 'pdf'
+          ? `ForensiTrack_Bulk_Case_Report_${todayStamp}.pdf`
+          : `ForensiTrack_Case_Reports_${todayStamp}.zip`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      setBulkOpen(false)
+      toast(bulkFormat === 'pdf' ? 'Bulk case report PDF downloaded' : 'Bulk case reports ZIP downloaded')
+      void refreshAudit()
+    } catch (err: any) {
+      setBulkError(err?.detail || err?.message || 'Failed to generate bulk case reports.')
+    } finally {
+      setBulkLoading(false)
+    }
+  }
 
   return (
     <>
@@ -333,21 +518,76 @@ export default function Cases() {
         description={isAdmin ? 'Create, assign and track every investigation.' : 'Investigations assigned to you.'}
         actions={
           isAdmin ? (
-            <Button variant="primary" onClick={() => setOpen(true)}>
-              <Plus size={16} />
-              Create Case
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setBulkScope('all')
+                  setBulkFormat('pdf')
+                  setBulkIncludeArchived(false)
+                  setBulkSelectedIds(new Set())
+                  setBulkCaseSearch('')
+                  setBulkError(null)
+                  setBulkOpen(true)
+                  void loadBulkCaseOptions()
+                }}
+              >
+                <FileArchive size={16} />
+                Generate Bulk Reports
+              </Button>
+              <Button variant="primary" onClick={() => setOpen(true)}>
+                <Plus size={16} />
+                Create Case
+              </Button>
+            </div>
           ) : undefined
         }
       />
 
+      <div className="flex justify-end mb-4">
+        <div
+          role="tablist"
+          aria-label="Case archive view"
+          className="inline-flex items-center rounded-lg border border-line bg-surface p-1 gap-1"
+        >
+          {(
+            [
+              { value: 'active', label: 'Active Cases' },
+              { value: 'archived', label: 'Archived Cases' },
+            ] as const
+          ).map((tab) => {
+            const active = archiveView === tab.value
+            return (
+              <button
+                key={tab.value}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleViewChange(tab.value)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                  active
+                    ? 'bg-gold/15 text-gold border border-gold/40'
+                    : 'text-mute hover:text-ink hover:bg-panel border border-transparent'
+                )}
+              >
+                {tab.value === 'archived' && <Archive size={13} />}
+                {tab.label}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
       <div className="flex flex-col sm:flex-row gap-3 mb-4">
         <SearchInput className="flex-1" value={q} onChange={handleQueryChange} placeholder="Search by case number, title or ID…" />
-        <FilterSelect label="All statuses" value={status} onChange={handleStatusChange} options={caseStatuses} />
+        {archiveView === 'active' && (
+          <FilterSelect label="All statuses" value={status} onChange={handleStatusChange} options={caseStatuses} />
+        )}
       </div>
 
       <DataTable
-        loading={loadingCases}
+        loading={archiveView === 'archived' ? loadingArchived : loadingCases}
         skeletonRows={5}
         rows={rows}
         rowKey={(c) => c.id}
@@ -356,7 +596,21 @@ export default function Cases() {
           {
             key: 'id',
             header: 'Case Number',
-            cell: (c) => <LinkCell to={`/cases/${c.id}`}>{c.caseNumber || c.id}</LinkCell>,
+            cell: (c) => {
+              const hasUnread = (notifications.unreadCases[c.id] || []).length > 0
+              return (
+                <span className="inline-flex items-center gap-2">
+                  <LinkCell to={`/cases/${c.id}`}>{c.caseNumber || c.id}</LinkCell>
+                  {hasUnread && (
+                    <span
+                      aria-label="Unread case updates"
+                      title="Unread updates"
+                      className="h-2 w-2 rounded-full bg-gold shrink-0"
+                    />
+                  )}
+                </span>
+              )
+            },
           },
           {
             key: 't',
@@ -389,6 +643,232 @@ export default function Cases() {
           }}
         />
       </Modal>
+
+      {isAdmin && (
+        <Modal
+          open={bulkOpen}
+          onClose={() => {
+            if (!bulkLoading) setBulkOpen(false)
+          }}
+          title="Generate Bulk Case Reports"
+          description="Download case reports as a single combined PDF or a ZIP of separate PDFs."
+        >
+          <div className="space-y-4">
+            <div>
+              <div className="text-xs font-medium uppercase tracking-wider text-mute mb-2">
+                Output Format
+              </div>
+              <div className="space-y-2 rounded-lg border border-line bg-well/40 p-3">
+                <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bulk-format"
+                    checked={bulkFormat === 'pdf'}
+                    onChange={() => {
+                      setBulkFormat('pdf')
+                      setBulkError(null)
+                    }}
+                    disabled={bulkLoading}
+                    className="mt-0.5 accent-[#d4af37]"
+                  />
+                  <span>
+                    <span className="font-medium">Combined PDF (Single File)</span>
+                    <span className="block text-xs text-mute">
+                      Merge all included case reports into one continuous PDF document.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bulk-format"
+                    checked={bulkFormat === 'zip'}
+                    onChange={() => {
+                      setBulkFormat('zip')
+                      setBulkError(null)
+                    }}
+                    disabled={bulkLoading}
+                    className="mt-0.5 accent-[#d4af37]"
+                  />
+                  <span>
+                    <span className="font-medium">Separate PDFs (ZIP Archive)</span>
+                    <span className="block text-xs text-mute">
+                      Download one individual PDF file per case inside a ZIP archive.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-medium uppercase tracking-wider text-mute mb-2">
+                Report Scope
+              </div>
+              <div className="space-y-2 rounded-lg border border-line bg-well/40 p-3">
+                <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bulk-scope"
+                    checked={bulkScope === 'all'}
+                    onChange={() => {
+                      setBulkScope('all')
+                      setBulkError(null)
+                    }}
+                    disabled={bulkLoading}
+                    className="mt-0.5 accent-[#d4af37]"
+                  />
+                  <span>
+                    <span className="font-medium">All Cases</span>
+                    <span className="block text-xs text-mute">
+                      {archiveView === 'active' && status && status !== 'open_all'
+                        ? `All eligible cases matching status filter (${status.replace('_', ' ')}).`
+                        : 'All eligible cases across the system.'}
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bulk-scope"
+                    checked={bulkScope === 'selected'}
+                    onChange={() => {
+                      setBulkScope('selected')
+                      setBulkError(null)
+                    }}
+                    disabled={bulkLoading}
+                    className="mt-0.5 accent-[#d4af37]"
+                  />
+                  <span>
+                    <span className="font-medium">
+                      Selected Cases ({bulkSelectedIds.size} selected)
+                    </span>
+                    <span className="block text-xs text-mute">
+                      Choose specific cases below to include in the ZIP archive.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {bulkScope === 'selected' && (
+              <div className="space-y-2 rounded-lg border border-line bg-surface p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <Input
+                    value={bulkCaseSearch}
+                    onChange={(e) => setBulkCaseSearch(e.target.value)}
+                    placeholder="Filter cases by number or title…"
+                    className="h-8 text-xs"
+                    disabled={bulkLoading}
+                  />
+                  {bulkSelectedIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setBulkSelectedIds(new Set())}
+                      className="text-xs text-mute hover:text-ink underline shrink-0 cursor-pointer"
+                    >
+                      Clear ({bulkSelectedIds.size})
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-44 overflow-y-auto divide-y divide-line/60 rounded border border-line bg-well/40">
+                  {loadingBulkCases ? (
+                    <div className="p-3 text-xs text-mute flex items-center gap-2">
+                      <Loader2 size={13} className="animate-spin" />
+                      Loading cases…
+                    </div>
+                  ) : eligibleBulkCases.length === 0 ? (
+                    <div className="p-3 text-xs text-mute">No matching cases available.</div>
+                  ) : (
+                    eligibleBulkCases.map((c) => (
+                      <label
+                        key={c.id}
+                        className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-panel cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={bulkSelectedIds.has(c.id)}
+                            onChange={() => toggleBulkCase(c.id)}
+                            disabled={bulkLoading}
+                            className="accent-[#d4af37]"
+                          />
+                          <span className="font-mono text-gold shrink-0">{c.caseNumber || c.id}</span>
+                          <span className="truncate text-ink">{c.title}</span>
+                        </span>
+                        <span className="text-[11px] text-mute shrink-0">
+                          {c.archivedAt ? 'Archived' : c.status.replace('_', ' ')}
+                        </span>
+                      </label>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
+            <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bulkIncludeArchived}
+                onChange={(e) => {
+                  const checked = e.target.checked
+                  setBulkIncludeArchived(checked)
+                  if (!checked) {
+                    const archivedSet = new Set(bulkAllCases.filter((c) => c.archivedAt).map((c) => c.id))
+                    setBulkSelectedIds((prev) => {
+                      const next = new Set(prev)
+                      archivedSet.forEach((id) => next.delete(id))
+                      return next
+                    })
+                  }
+                  setBulkError(null)
+                }}
+                disabled={bulkLoading}
+                className="mt-0.5 accent-[#d4af37]"
+              />
+              <span>
+                <span className="font-medium">Include Archived Cases</span>
+                <span className="block text-xs text-mute">
+                  When unchecked, only non-archived cases (Open, In Progress, Closed) are included.
+                </span>
+              </span>
+            </label>
+
+            <div className="rounded-lg border border-line bg-surface/60 px-3.5 py-2 text-xs text-mute">
+              Maximum <strong className="text-ink">25 case reports per export</strong>.
+            </div>
+
+            {bulkError && (
+              <div className="flex items-start gap-2 rounded-lg border border-bad/40 bg-bad/10 px-3.5 py-2.5 text-xs text-bad">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span>{bulkError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button size="sm" onClick={() => setBulkOpen(false)} disabled={bulkLoading}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={bulkLoading || (bulkScope === 'selected' && bulkSelectedIds.size === 0)}
+                onClick={() => void handleBulkGenerate()}
+              >
+                {bulkLoading ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <FileArchive size={13} />
+                )}
+                {bulkLoading
+                  ? 'Generating Reports…'
+                  : bulkFormat === 'pdf'
+                  ? 'Generate PDF'
+                  : 'Generate ZIP'}
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </>
   )
 }

@@ -7,7 +7,7 @@ import { AccessDenied } from '../components/Layout'
 import { RecoverEvidenceModal, TransferModal } from '../components/EvidenceModals'
 import { FileViewerModal, OriginalFileCard } from '../components/FileViewer'
 import { downloadEvidenceFile } from '../services/evidenceFiles'
-import { api } from '../services/api'
+import { api, getLastServerTime } from '../services/api'
 import { fmtDT, fmtSize } from '../lib/utils'
 import type { CustodyRecord } from '../lib/types'
 
@@ -28,6 +28,8 @@ export default function EvidenceDetail() {
     refreshEvidenceRecoveries,
     initializeEvidenceArchive,
     refreshAudit,
+    refreshNotifications,
+    markNotificationRead,
     toast,
   } = useApp()
 
@@ -43,10 +45,20 @@ export default function EvidenceDetail() {
   useEffect(() => {
     setFileBlob(null)
     if (!e?.id) return
-    void refreshEvidenceCustody(e.id)
-    void refreshEvidenceVerifications(e.id)
-    void refreshEvidenceRecoveries(e.id)
-  }, [e?.id, refreshEvidenceCustody, refreshEvidenceVerifications, refreshEvidenceRecoveries])
+    let active = true
+    void (async () => {
+      await Promise.all([
+        refreshEvidenceCustody(e.id),
+        refreshEvidenceVerifications(e.id),
+        refreshEvidenceRecoveries(e.id),
+      ])
+      const watermark = getLastServerTime()
+      if (active) void markNotificationRead('evidence', e.id, 'overview', watermark)
+    })()
+    return () => {
+      active = false
+    }
+  }, [e?.id, refreshEvidenceCustody, refreshEvidenceVerifications, refreshEvidenceRecoveries, markNotificationRead])
 
   if (!e) {
     return (

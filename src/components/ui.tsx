@@ -255,13 +255,14 @@ export function MetaCard({ items, cols = 2 }: { items: { label: string; value: R
     </dl>
   )
 }
-export function Tabs({ tabs, value, onChange }: { tabs: { id: string; label: string; count?: number }[]; value: string; onChange: (v: string) => void }) {
+export function Tabs({ tabs, value, onChange }: { tabs: { id: string; label: string; count?: number; dot?: boolean }[]; value: string; onChange: (v: string) => void }) {
   return (
     <div className="flex flex-wrap gap-1 border-b border-line mb-5">
       {tabs.map((t) => (
-        <button key={t.id} onClick={() => onChange(t.id)} className={cn('px-4 py-2.5 text-sm font-medium whitespace-nowrap border-b-2 -mb-px transition-colors', value === t.id ? 'border-gold text-gold' : 'border-transparent text-mute hover:text-ink')}>
-          {t.label}
+        <button key={t.id} onClick={() => onChange(t.id)} className={cn('inline-flex items-center px-4 py-2.5 text-sm font-medium whitespace-nowrap border-b-2 -mb-px transition-colors', value === t.id ? 'border-gold text-gold' : 'border-transparent text-mute hover:text-ink')}>
+          <span>{t.label}</span>
           {t.count !== undefined && <span className="ml-2 text-xs text-mute">{t.count}</span>}
+          {t.dot && <span aria-label="Unread updates" className="ml-2 h-2 w-2 rounded-full bg-gold shrink-0" />}
         </button>
       ))}
     </div>
@@ -316,17 +317,34 @@ export interface Column<T> {
 }
 const hideCls = { sm: 'hidden sm:table-cell', md: 'hidden md:table-cell', lg: 'hidden lg:table-cell', xl: 'hidden xl:table-cell' }
 
+function getPageNumbers(current: number, totalPages: number): (number | 'ellipsis')[] {
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1)
+  const pages: (number | 'ellipsis')[] = [1]
+  const start = Math.max(2, current - 1)
+  const end = Math.min(totalPages - 1, current + 1)
+  if (start > 2) pages.push('ellipsis')
+  for (let p = start; p <= end; p++) pages.push(p)
+  if (end < totalPages - 1) pages.push('ellipsis')
+  pages.push(totalPages)
+  return pages
+}
+
 export function Pagination({ page, pages, total, size, onChange }: { page: number; pages: number; total: number; size: number; onChange: (p: number) => void }) {
   const from = total === 0 ? 0 : (page - 1) * size + 1
   const to = Math.min(total, page * size)
+  const pageItems = getPageNumbers(page, pages)
   return (
     <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3 border-t border-line text-xs text-mute">
       <span>Showing {from}–{to} of {total}</span>
       <div className="flex items-center gap-1">
         <Button size="sm" variant="ghost" disabled={page <= 1} onClick={() => onChange(page - 1)} aria-label="Previous page"><ChevronLeft size={14} /></Button>
-        {Array.from({ length: pages }, (_, i) => i + 1).map((n) => (
-          <button key={n} onClick={() => onChange(n)} className={cn('h-8 min-w-8 px-2 rounded-lg text-xs', n === page ? 'bg-gold/15 text-gold border border-gold/40' : 'hover:bg-panel text-mute')}>{n}</button>
-        ))}
+        {pageItems.map((item, idx) =>
+          item === 'ellipsis' ? (
+            <span key={`e-${idx}`} className="px-1.5 text-mute select-none">…</span>
+          ) : (
+            <button key={item} onClick={() => onChange(item)} className={cn('h-8 min-w-8 px-2 rounded-lg text-xs', item === page ? 'bg-gold/15 text-gold border border-gold/40' : 'hover:bg-panel text-mute')}>{item}</button>
+          )
+        )}
         <Button size="sm" variant="ghost" disabled={page >= pages} onClick={() => onChange(page + 1)} aria-label="Next page"><ChevronRight size={14} /></Button>
       </div>
     </div>
@@ -340,6 +358,7 @@ export function DataTable<T>({
   pageSize = 8,
   empty,
   paginate = true,
+  serverPagination,
   loading = false,
   skeletonRows = 4,
   onRowClick,
@@ -350,16 +369,21 @@ export function DataTable<T>({
   pageSize?: number
   empty?: ReactNode
   paginate?: boolean
+  serverPagination?: { page: number; total: number; onPageChange: (page: number) => void }
   loading?: boolean
   skeletonRows?: number
   onRowClick?: (r: T) => void
 }) {
-  const [page, setPage] = useState(1)
-  const pages = Math.max(1, Math.ceil(rows.length / pageSize))
+  const [internalPage, setInternalPage] = useState(1)
+  const isServer = !!serverPagination
+  const page = isServer ? serverPagination.page : internalPage
+  const totalCount = isServer ? serverPagination.total : rows.length
+  const pages = Math.max(1, Math.ceil(totalCount / pageSize))
   useEffect(() => {
-    if (page > pages) setPage(1)
-  }, [rows.length, pages, page])
-  const slice = paginate ? rows.slice((page - 1) * pageSize, page * pageSize) : rows
+    if (!isServer && internalPage > pages) setInternalPage(1)
+  }, [isServer, rows.length, pages, internalPage])
+  const slice = isServer || !paginate ? rows : rows.slice((page - 1) * pageSize, page * pageSize)
+  const handlePageChange = isServer ? serverPagination.onPageChange : setInternalPage
   return (
     <Card className="overflow-hidden">
       <div className="overflow-x-auto">
@@ -408,8 +432,8 @@ export function DataTable<T>({
           </tbody>
         </table>
       </div>
-      {!loading && rows.length === 0 && (empty ?? <EmptyState title="No records found" description="Try adjusting your search or filters." />)}
-      {!loading && paginate && rows.length > 0 && <Pagination page={page} pages={pages} total={rows.length} size={pageSize} onChange={setPage} />}
+      {!loading && totalCount === 0 && (empty ?? <EmptyState title="No records found" description="Try adjusting your search or filters." />)}
+      {!loading && paginate && totalCount > 0 && <Pagination page={page} pages={pages} total={totalCount} size={pageSize} onChange={handlePageChange} />}
     </Card>
   )
 }

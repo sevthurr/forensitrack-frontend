@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
-import { AlertTriangle, CheckCircle2, FilterX, Info, Loader2, RefreshCw, ShieldCheck } from 'lucide-react'
+import { AlertTriangle, Archive, ArrowDown, ArrowUp, CheckCircle2, FileDown, FilterX, Info, Loader2, RefreshCw, ShieldCheck } from 'lucide-react'
 import { useApp } from '../store/AppContext'
 import { Badge, Button, DataTable, Drawer, Field, FilterSelect, Input, MetaCard, Modal, Mono, PageHeader, SearchInput } from '../components/ui'
-import { api, type AuditVerificationResult } from '../services/api'
+import { api, type AuditLogItem, type AuditVerificationResult } from '../services/api'
 import { fmtDT } from '../lib/utils'
 import type { AuditEntry } from '../lib/types'
 
@@ -28,6 +28,8 @@ const ACTION_LABELS: Record<string, string> = {
   CASE_CREATED: 'Case Created',
   CASE_UPDATED: 'Case Updated',
   CASE_STATUS_CHANGED: 'Case Status Changed',
+  CASE_ARCHIVED: 'Case Archived',
+  CASE_UNARCHIVED: 'Case Unarchived',
   INVESTIGATOR_ASSIGNED: 'Investigator Assigned',
   INVESTIGATOR_UNASSIGNED: 'Investigator Unassigned',
   CASE_NOTE_ADDED: 'Case Note Added',
@@ -52,6 +54,9 @@ const ACTION_LABELS: Record<string, string> = {
   USER_STATUS_CHANGED: 'User Status Changed',
   PROFILE_UPDATED: 'Profile Updated',
   REPORT_GENERATED: 'Case Report Generated',
+  BULK_REPORT_GENERATED: 'Bulk Case Reports Generated',
+  AUDIT_LOGS_ARCHIVED: 'Audit Logs Archived',
+  AUDIT_REPORT_GENERATED: 'Audit Report Generated',
 }
 
 function getActionCategory(action: string, recordType?: string): string {
@@ -110,22 +115,80 @@ const USER_ID_DETAIL_KEYS = new Set([
   'registered_by',
 ])
 
+const PAGE_SIZE = 10
+
+function mapAuditItem(a: AuditLogItem): AuditEntry {
+  const detailEntries = Object.entries(a.details || {})
+  const detailText = detailEntries.length
+    ? detailEntries
+        .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+        .join(' · ')
+    : '—'
+  return {
+    id: a.id,
+    at: a.created_at,
+    userId: a.actor_name || a.actor_id,
+    action: a.action,
+    recordType: a.entity_type,
+    recordId: a.entity_id || '—',
+    details: detailText,
+    rawDetails: a.details || {},
+    resolvedUsers: a.resolved_users || {},
+  }
+}
+
+function formatReadableDate(isoDate: string): string {
+  if (!isoDate) return 'selected date'
+  const [y, m, d] = isoDate.split('-').map(Number)
+  if (!y || !m || !d) return isoDate
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.toLocaleDateString('en-US', {
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  })
+}
+
 export default function AuditLogs() {
-  const { visibleAudit, refreshAudit, isAdmin, userName, user, me } = useApp()
+  const { isAdmin, userName, user, me, toast } = useApp()
   const [params] = useSearchParams()
   const initialQuery = params.get('q') ?? ''
   const [q, setQ] = useState(initialQuery)
+  const [debouncedQ, setDebouncedQ] = useState(initialQuery)
   const [category, setCategory] = useState('')
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
-  const [refreshing, setRefreshing] = useState(false)
+  const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
+  const [page, setPage] = useState(1)
+  const [rows, setRows] = useState<AuditEntry[]>([])
+  const [total, setTotal] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [selected, setSelected] = useState<AuditEntry | null>(null)
+  const requestSeqRef = useRef(0)
 
   // Administrator-only audit integrity verification state
   const [verifyOpen, setVerifyOpen] = useState(false)
   const [verifying, setVerifying] = useState(false)
   const [verifyResult, setVerifyResult] = useState<AuditVerificationResult | null>(null)
   const [verifyError, setVerifyError] = useState<string | null>(null)
+
+  // Administrator-only Archive Logs modal state
+  const [archiveOpen, setArchiveOpen] = useState(false)
+  const [cutoffDate, setCutoffDate] = useState('')
+  const [archiving, setArchiving] = useState(false)
+  const [archiveError, setArchiveError] = useState<string | null>(null)
+
+  // Administrator-only Generate Report modal state
+  const [reportOpen, setReportOpen] = useState(false)
+  const [includeRecent, setIncludeRecent] = useState(true)
+  const [includeArchived, setIncludeArchived] = useState(false)
+  const [useDateRange, setUseDateRange] = useState(false)
+  const [reportFrom, setReportFrom] = useState('')
+  const [reportTo, setReportTo] = useState('')
+  const [generatingReport, setGeneratingReport] = useState(false)
+  const [reportError, setReportError] = useState<string | null>(null)
 
   const runVerification = async () => {
     if (verifying) return
@@ -144,39 +207,130 @@ export default function AuditLogs() {
 
   useEffect(() => {
     const paramQ = params.get('q') ?? ''
-    if (paramQ) setQ(paramQ)
+    if (paramQ) {
+      setQ(paramQ)
+      setDebouncedQ(paramQ)
+      setPage(1)
+    }
   }, [params])
 
   useEffect(() => {
-    void refreshAudit()
-  }, [refreshAudit])
+    const timer = window.setTimeout(() => {
+      setDebouncedQ(q)
+      setPage(1)
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [q])
 
-  const handleRefresh = async () => {
-    setRefreshing(true)
-    await refreshAudit()
-    setRefreshing(false)
+  const fetchLogs = useCallback(async () => {
+    const seq = ++requestSeqRef.current
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const res = await api.audit.list({
+        search: debouncedQ.trim() || undefined,
+        category: category || undefined,
+        start_date: from ? `${from}T00:00:00Z` : undefined,
+        end_date: to ? `${to}T23:59:59.999Z` : undefined,
+        sort_order: sortOrder,
+        skip: (page - 1) * PAGE_SIZE,
+        limit: PAGE_SIZE,
+      })
+      if (seq !== requestSeqRef.current) return
+      setRows((res.items || []).map(mapAuditItem))
+      setTotal(res.total || 0)
+    } catch (err: any) {
+      if (seq !== requestSeqRef.current) return
+      setRows([])
+      setTotal(0)
+      setLoadError(err?.detail || err?.message || 'Unable to load activity logs.')
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setLoading(false)
+      }
+    }
+  }, [debouncedQ, category, from, to, sortOrder, page])
+
+  useEffect(() => {
+    void fetchLogs()
+  }, [fetchLogs])
+
+  const handleArchiveSubmit = async () => {
+    if (!cutoffDate) {
+      setArchiveError('Please select a cutoff date.')
+      return
+    }
+    setArchiving(true)
+    setArchiveError(null)
+    try {
+      const res = await api.audit.archive(cutoffDate)
+      setArchiveOpen(false)
+      setCutoffDate('')
+      toast(res.message, res.archived_count > 0 ? 'success' : 'info')
+      if (page !== 1) {
+        setPage(1)
+      } else {
+        void fetchLogs()
+      }
+    } catch (err: any) {
+      setArchiveError(err?.detail || err?.message || 'Unable to archive audit logs.')
+    } finally {
+      setArchiving(false)
+    }
   }
 
-  const rows = useMemo(() => {
-    const query = q.trim().toLowerCase()
-    return visibleAudit.filter((a) => {
-      if (category && getActionCategory(a.action, a.recordType) !== category) return false
-      if (from && a.at.slice(0, 10) < from) return false
-      if (to && a.at.slice(0, 10) > to) return false
-      if (!query) return true
-      const actor = userName(a.userId).toLowerCase()
-      const actionLabel = formatAction(a.action).toLowerCase()
-      const searchable = `${a.id} ${a.recordId} ${a.action} ${actionLabel} ${actor} ${a.recordType} ${a.details}`.toLowerCase()
-      return searchable.includes(query)
-    })
-  }, [visibleAudit, q, category, from, to, userName])
+  const handleGenerateReport = async () => {
+    if (!includeRecent && !includeArchived) {
+      setReportError('Select at least one scope (Recent Logs or Archived Logs).')
+      return
+    }
+    if (useDateRange) {
+      if (!reportFrom || !reportTo) {
+        setReportError('Both From and To dates are required when filtering by custom date range.')
+        return
+      }
+      if (reportFrom > reportTo) {
+        setReportError('From date cannot be later than To date.')
+        return
+      }
+    }
+    setGeneratingReport(true)
+    setReportError(null)
+    try {
+      const blob = await api.audit.generateReportPdf({
+        include_recent: includeRecent,
+        include_archived: includeArchived,
+        use_date_range: useDateRange,
+        start_date: useDateRange ? reportFrom : undefined,
+        end_date: useDateRange ? reportTo : undefined,
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      const todayStamp = new Date().toISOString().slice(0, 10)
+      a.href = url
+      a.download = `ForensiTrack_Audit_Report_${todayStamp}.pdf`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      setReportOpen(false)
+      toast('Audit report PDF generated.', 'success')
+      void fetchLogs()
+    } catch (err: any) {
+      setReportError(err?.detail || err?.message || 'Unable to generate audit report.')
+    } finally {
+      setGeneratingReport(false)
+    }
+  }
 
   const dirty = q || category || from || to
   const clear = () => {
     setQ('')
+    setDebouncedQ('')
     setCategory('')
     setFrom('')
     setTo('')
+    setPage(1)
   }
 
   return (
@@ -190,18 +344,42 @@ export default function AuditLogs() {
         }
         actions={
           isAdmin ? (
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setVerifyOpen(true)
-                void runVerification()
-              }}
-              disabled={verifying}
-            >
-              <ShieldCheck size={14} />
-              Verify Integrity
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setArchiveError(null)
+                  setArchiveOpen(true)
+                }}
+              >
+                <Archive size={14} />
+                Archive Logs
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setReportError(null)
+                  setReportOpen(true)
+                }}
+              >
+                <FileDown size={14} />
+                Generate Report
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setVerifyOpen(true)
+                  void runVerification()
+                }}
+                disabled={verifying}
+              >
+                <ShieldCheck size={14} />
+                Verify Integrity
+              </Button>
+            </div>
           ) : undefined
         }
       />
@@ -213,20 +391,88 @@ export default function AuditLogs() {
             placeholder={isAdmin ? 'Search by user, action, or ID…' : 'Search by action or ID…'}
           />
         </div>
-        <FilterSelect label="All actions" value={category} onChange={setCategory} options={ACTION_CATEGORY_OPTIONS} />
+        <FilterSelect
+          label="All actions"
+          value={category}
+          onChange={(v) => {
+            setCategory(v)
+            setPage(1)
+          }}
+          options={ACTION_CATEGORY_OPTIONS}
+        />
         <div className="flex flex-wrap sm:flex-nowrap items-end gap-2.5">
-          <Field label="From"><Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="w-40" /></Field>
-          <Field label="To"><Input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="w-40" /></Field>
+          <Field label="From">
+            <Input
+              type="date"
+              value={from}
+              onChange={(e) => {
+                setFrom(e.target.value)
+                setPage(1)
+              }}
+              className="w-40"
+            />
+          </Field>
+          <Field label="To">
+            <Input
+              type="date"
+              value={to}
+              onChange={(e) => {
+                setTo(e.target.value)
+                setPage(1)
+              }}
+              className="w-40"
+            />
+          </Field>
           <Button onClick={clear} disabled={!dirty}><FilterX size={15} />Clear filters</Button>
         </div>
       </div>
+      {loadError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-bad/40 bg-bad/10 px-4 py-3 mb-4 text-sm text-bad">
+          <span className="flex items-center gap-2">
+            <AlertTriangle size={16} className="shrink-0" />
+            {loadError}
+          </span>
+          <Button size="sm" variant="ghost" onClick={() => void fetchLogs()}>
+            <RefreshCw size={13} />
+            Retry
+          </Button>
+        </div>
+      )}
       <DataTable
         rows={rows}
         rowKey={(a) => a.id}
-        pageSize={10}
+        pageSize={PAGE_SIZE}
+        loading={loading}
+        serverPagination={{
+          page,
+          total,
+          onPageChange: setPage,
+        }}
         onRowClick={(a) => setSelected(a)}
         columns={[
-          { key: 't', header: 'Timestamp', cell: (a) => <Mono>{fmtDT(a.at)}</Mono> },
+          {
+            key: 't',
+            header: (
+              <button
+                type="button"
+                onClick={() => {
+                  setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))
+                  setPage(1)
+                }}
+                className="inline-flex items-center gap-1.5 uppercase tracking-wider hover:text-ink transition-colors cursor-pointer"
+                aria-label={`Sort by timestamp (${sortOrder === 'desc' ? 'newest first' : 'oldest first'})`}
+                title={sortOrder === 'desc' ? 'Newest first — click to sort oldest first' : 'Oldest first — click to sort newest first'}
+              >
+                <span>Timestamp</span>
+                {sortOrder === 'desc' ? (
+                  <ArrowDown size={13} className="text-gold" />
+                ) : (
+                  <ArrowUp size={13} className="text-gold" />
+                )}
+              </button>
+            ),
+            cell: (a) => <Mono>{fmtDT(a.at)}</Mono>,
+          },
           { key: 'u', header: 'User', cell: (a) => userName(a.userId) },
           {
             key: 'a',
@@ -238,7 +484,6 @@ export default function AuditLogs() {
             ),
           },
           { key: 'rt', header: 'Record Type', hide: 'lg', cell: (a) => a.recordType },
-          { key: 'ri', header: 'Record ID', hide: 'sm', cell: (a) => <Mono>{a.recordId}</Mono> },
           { key: 'd', header: 'Details', hide: 'md', cell: (a) => <span className="block max-w-[340px] truncate text-mute" title={a.details}>{a.details}</span> },
         ]}
       />
@@ -445,6 +690,175 @@ export default function AuditLogs() {
               </Button>
               <Button size="sm" variant="primary" onClick={() => setVerifyOpen(false)}>
                 Close
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {isAdmin && (
+        <Modal
+          open={archiveOpen}
+          onClose={() => {
+            if (!archiving) setArchiveOpen(false)
+          }}
+          title="Archive Audit Logs"
+        >
+          <div className="space-y-4">
+            <p className="text-xs text-mute leading-relaxed">
+              Hide older audit records from the main Audit Logs table without deleting or modifying them.
+              Archived records remain permanently stored, verifiable via Verify Integrity, and exportable via Generate Report.
+            </p>
+            <Field label="Archive records created before">
+              <Input
+                type="date"
+                value={cutoffDate}
+                onChange={(e) => {
+                  setCutoffDate(e.target.value)
+                  setArchiveError(null)
+                }}
+              />
+            </Field>
+            {cutoffDate && (
+              <div className="rounded-lg border border-line bg-well/40 px-3.5 py-2.5 text-xs text-ink">
+                Archive audit records created before{' '}
+                <span className="font-semibold text-gold">{formatReadableDate(cutoffDate)}</span>.
+              </div>
+            )}
+            {archiveError && (
+              <div className="rounded-lg border border-bad/40 bg-bad/10 px-3.5 py-2.5 text-xs text-bad">
+                {archiveError}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button size="sm" onClick={() => setArchiveOpen(false)} disabled={archiving}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void handleArchiveSubmit()}
+                disabled={archiving || !cutoffDate}
+              >
+                {archiving ? <Loader2 size={13} className="animate-spin" /> : <Archive size={13} />}
+                Confirm Archive
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {isAdmin && (
+        <Modal
+          open={reportOpen}
+          onClose={() => {
+            if (!generatingReport) setReportOpen(false)
+          }}
+          title="Generate Audit Report"
+        >
+          <div className="space-y-4">
+            <div>
+              <div className="text-xs font-medium uppercase tracking-wider text-mute mb-2">
+                Scope
+              </div>
+              <div className="space-y-2 rounded-lg border border-line bg-well/40 p-3">
+                <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeRecent}
+                    onChange={(e) => {
+                      setIncludeRecent(e.target.checked)
+                      setReportError(null)
+                    }}
+                    className="mt-0.5 accent-[#d4af37]"
+                  />
+                  <span>
+                    <span className="font-medium">Recent Logs</span>
+                    <span className="block text-xs text-mute">
+                      All currently unarchived audit records, regardless of age.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeArchived}
+                    onChange={(e) => {
+                      setIncludeArchived(e.target.checked)
+                      setReportError(null)
+                    }}
+                    className="mt-0.5 accent-[#d4af37]"
+                  />
+                  <span>
+                    <span className="font-medium">Archived Logs</span>
+                    <span className="block text-xs text-mute">
+                      Audit records previously archived by an administrator.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <label className="flex items-center gap-2.5 text-sm text-ink cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useDateRange}
+                  onChange={(e) => {
+                    setUseDateRange(e.target.checked)
+                    setReportError(null)
+                  }}
+                  className="accent-[#d4af37]"
+                />
+                <span>Filter by custom date range</span>
+              </label>
+
+              {useDateRange && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+                  <Field label="From">
+                    <Input
+                      type="date"
+                      value={reportFrom}
+                      onChange={(e) => {
+                        setReportFrom(e.target.value)
+                        setReportError(null)
+                      }}
+                    />
+                  </Field>
+                  <Field label="To">
+                    <Input
+                      type="date"
+                      value={reportTo}
+                      onChange={(e) => {
+                        setReportTo(e.target.value)
+                        setReportError(null)
+                      }}
+                    />
+                  </Field>
+                </div>
+              )}
+            </div>
+
+            {reportError && (
+              <div className="rounded-lg border border-bad/40 bg-bad/10 px-3.5 py-2.5 text-xs text-bad">
+                {reportError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button size="sm" onClick={() => setReportOpen(false)} disabled={generatingReport}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void handleGenerateReport()}
+                disabled={generatingReport || (!includeRecent && !includeArchived)}
+              >
+                {generatingReport ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <FileDown size={13} />
+                )}
+                Generate Report
               </Button>
             </div>
           </div>

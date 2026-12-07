@@ -98,6 +98,7 @@ export default function Dashboard() {
   const totalCasesCount = stats?.total_cases || 0
   const totalEvidenceCount = stats?.total_evidence || 0
   const closedCasesCount = stats?.closed_cases || 0
+  const archivedCasesCount = stats?.archived_cases || 0
   const greeting = getTimeGreeting()
   const firstName = (me?.name || 'User').trim().split(/\s+/)[0] || 'User'
 
@@ -141,7 +142,7 @@ export default function Dashboard() {
           icon={FolderCheck}
           label="Closed Cases"
           value={closedCasesCount}
-          description="Investigations completed"
+          description={archivedCasesCount > 0 ? `Investigations completed · ${archivedCasesCount} archived` : 'Investigations completed'}
           loading={isInitialLoading}
           to="/cases?status=closed"
         />

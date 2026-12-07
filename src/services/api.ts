@@ -29,6 +29,11 @@ interface RequestOptions extends RequestInit {
 
 const PUBLIC_AUTH_HASH_PREFIXES = ['#/login', '#/accept-invite', '#/mfa-setup', '#/mfa-verify']
 let isHandlingUnauthorized = false
+let lastServerTime: string | undefined
+
+export function getLastServerTime(): string | undefined {
+  return lastServerTime
+}
 
 async function handleUnauthorizedSession(): Promise<void> {
   if (isHandlingUnauthorized) return
@@ -94,6 +99,11 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
     throw new ApiError(0, err.message || 'Network request failed. Is the backend server running?')
   }
 
+  const srvTime = response.headers.get('X-Server-Time')
+  if (srvTime) {
+    lastServerTime = srvTime
+  }
+
   if (!response.ok) {
     if (response.status === 401) {
       if (!_retried && !hadExplicitAuth) {
@@ -113,6 +123,8 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
       data = errorJson
       if (typeof errorJson.detail === 'string') {
         detail = errorJson.detail
+      } else if (errorJson.detail && typeof errorJson.detail === 'object' && typeof errorJson.detail.message === 'string') {
+        detail = errorJson.detail.message
       } else if (Array.isArray(errorJson.detail)) {
         // FastAPI 422 validation errors
         detail = errorJson.detail.map((d: any) => `${d.loc?.join('.') || 'field'}: ${d.msg}`).join(', ')
@@ -189,6 +201,7 @@ export interface DashboardStats {
   open_cases: number
   in_progress_cases: number
   closed_cases: number
+  archived_cases: number
   total_evidence: number
   cases_by_status: { status: string; count: number }[]
   evidence_by_type: { file_type: string; count: number }[]
@@ -217,6 +230,18 @@ export interface CaseItem {
     assigned_by: string
     assigned_at: string
   }[]
+  archived_at?: string | null
+  archived_by?: string | null
+  archived_by_name?: string | null
+  archive_reason?: string | null
+  archive_integrity_summary?: {
+    verified_count: number
+    mismatched_count: number
+    unavailable_count: number
+    total_count: number
+    summary_text: string
+    verified_at?: string
+  } | null
   created_at: string
   updated_at: string
 }
@@ -408,15 +433,29 @@ export const api = {
 
   // Cases
   cases: {
-    list: (params?: { search?: string; status?: string; skip?: number; limit?: number }) =>
-      request<CaseListResult>('/api/cases', { params }),
+    list: (params?: {
+      search?: string
+      status?: string
+      archive_filter?: 'active' | 'archived' | 'all'
+      skip?: number
+      limit?: number
+    }) => request<CaseListResult>('/api/cases', { params }),
+    getNextNumber: () => request<{ next_case_number: string }>('/api/cases/next-number'),
     get: (id: string) => request<CaseDetail>(`/api/cases/${id}`),
-    create: (data: { case_number: string; title: string; description?: string }) =>
+    create: (data: { case_number?: string; title: string; description?: string }) =>
       request<CaseItem>('/api/cases', { method: 'POST', body: JSON.stringify(data) }),
     update: (id: string, data: { title?: string; description?: string }) =>
       request<CaseItem>(`/api/cases/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
     updateStatus: (id: string, status: 'open' | 'in_progress' | 'closed') =>
       request<CaseItem>(`/api/cases/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+    archive: (
+      id: string,
+      data: {
+        reason: 'Investigation Completed' | 'Retained for Future Reference' | 'Administrative Closure' | 'Other'
+        custom_reason?: string
+      }
+    ) => request<CaseItem>(`/api/cases/${id}/archive`, { method: 'POST', body: JSON.stringify(data) }),
+    unarchive: (id: string) => request<CaseItem>(`/api/cases/${id}/unarchive`, { method: 'POST' }),
     getAssignments: (caseId: string) =>
       request<CaseDetail['assigned_investigators']>(`/api/cases/${caseId}/assignments`),
     assignInvestigator: (caseId: string, investigatorId: string) =>
@@ -526,11 +565,36 @@ export const api = {
       actor_id?: string
       entity_type?: string
       action?: string
-      from_date?: string
-      to_date?: string
+      category?: string
+      search?: string
+      start_date?: string
+      end_date?: string
+      sort_order?: 'desc' | 'asc'
       skip?: number
       limit?: number
     }) => request<{ total: number; items: AuditLogItem[] }>('/api/audit', { params }),
+    archive: (cutoff_date: string) =>
+      request<{
+        archived_count: number
+        cutoff_date: string
+        cutoff_at: string
+        audit_event_id: string | null
+        message: string
+      }>('/api/audit/archive', {
+        method: 'POST',
+        body: JSON.stringify({ cutoff_date }),
+      }),
+    generateReportPdf: (payload: {
+      include_recent: boolean
+      include_archived: boolean
+      use_date_range: boolean
+      start_date?: string
+      end_date?: string
+    }) =>
+      request<Blob>('/api/audit/report/pdf', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
     verify: (params?: { checkpoint_sequence?: number; checkpoint_hash?: string }) =>
       request<AuditVerificationResult>('/api/audit/verify', { params }),
   },
@@ -539,5 +603,52 @@ export const api = {
   reports: {
     getCasePdf: (caseId: string) =>
       request<Blob>(`/api/reports/cases/${caseId}/pdf`),
+    getBulkCasesReport: (payload: {
+      scope: 'all' | 'selected'
+      case_ids?: string[]
+      include_archived: boolean
+      status?: 'open' | 'in_progress' | 'closed' | null
+      output_format: 'zip' | 'pdf'
+    }) =>
+      request<Blob>('/api/reports/cases/bulk', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        asBlob: true,
+      }),
+  },
+
+  // Notifications
+  notifications: {
+    getIndicators: () =>
+      request<{
+        cases: boolean
+        evidence: boolean
+        unread_cases: Record<string, ('overview' | 'evidence' | 'custody' | 'notes')[]>
+        unread_evidence: string[]
+        unread_case_evidence: string[]
+        unread_custody: string[]
+        unread_notes: string[]
+        server_time: string
+      }>('/api/notifications/indicators'),
+    markRead: (
+      nav_section: 'cases' | 'evidence',
+      entity_id?: string,
+      tab?: 'overview' | 'evidence' | 'custody' | 'notes',
+      read_up_to?: string
+    ) =>
+      request<{
+        nav_section: 'cases' | 'evidence'
+        entity_id?: string | null
+        tab?: string | null
+        last_read_at: string
+      }>('/api/notifications/mark-read', {
+        method: 'POST',
+        body: JSON.stringify({
+          nav_section,
+          ...(entity_id ? { entity_id } : {}),
+          ...(tab ? { tab } : {}),
+          ...(read_up_to ? { read_up_to } : {}),
+        }),
+      }),
   },
 }

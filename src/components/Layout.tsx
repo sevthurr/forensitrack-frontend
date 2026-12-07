@@ -34,7 +34,7 @@ export function RequireAdmin() {
 }
 
 export function Layout() {
-  const { me, aal, hasVerifiedMfa, isAdmin, logout, userName, loadingAuth } = useApp()
+  const { me, aal, hasVerifiedMfa, isAdmin, logout, userName, loadingAuth, notifications } = useApp()
   const nav = useNavigate()
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
@@ -102,18 +102,32 @@ export function Layout() {
             <div key={g.label}>
               <div className={cn('px-3 mb-1.5 text-[10px] uppercase tracking-[0.18em] text-mute/60', collapsed && 'lg:hidden')}>{g.label}</div>
               <div className="space-y-0.5">
-                {g.items.map((i) => (
-                  <NavLink key={i.to} to={i.to} end={'end' in i && i.end} onClick={() => setDrawer(false)} title={i.label}
-                    className={({ isActive }) => cn('relative flex items-center gap-3 h-10 rounded-lg px-3 text-sm transition-colors', collapsed && 'lg:justify-center lg:px-0', isActive ? 'bg-gold/10 text-gold' : 'text-mute hover:text-ink hover:bg-panel')}>
-                    {({ isActive }) => (
-                      <>
-                        {isActive && <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-gold" />}
-                        <i.icon size={18} className="shrink-0" />
-                        <span className={cn(collapsed && 'lg:hidden')}>{i.label}</span>
-                      </>
-                    )}
-                  </NavLink>
-                ))}
+                {g.items.map((i) => {
+                  const hasUnread =
+                    (i.to === '/cases' && notifications.cases) ||
+                    (i.to === '/evidence' && notifications.evidence)
+                  return (
+                    <NavLink key={i.to} to={i.to} end={'end' in i && i.end} onClick={() => setDrawer(false)} title={hasUnread ? `${i.label} — Unread updates` : i.label}
+                      className={({ isActive }) => cn('relative flex items-center gap-3 h-10 rounded-lg px-3 text-sm transition-colors', collapsed && 'lg:justify-center lg:px-0', isActive ? 'bg-gold/10 text-gold' : 'text-mute hover:text-ink hover:bg-panel')}>
+                      {({ isActive }) => (
+                        <>
+                          {isActive && <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-gold" />}
+                          <i.icon size={18} className="shrink-0" />
+                          <span className={cn('flex-1 truncate', collapsed && 'lg:hidden')}>{i.label}</span>
+                          {hasUnread && (
+                            <span
+                              aria-label={`Unread updates in ${i.label}`}
+                              className={cn(
+                                'h-2 w-2 rounded-full bg-gold shrink-0',
+                                collapsed && 'lg:absolute lg:top-2 lg:right-3'
+                              )}
+                            />
+                          )}
+                        </>
+                      )}
+                    </NavLink>
+                  )
+                })}
               </div>
             </div>
           ))}

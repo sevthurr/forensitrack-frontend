@@ -20,6 +20,18 @@ export interface Case {
   investigatorId?: string
   investigatorIds?: string[]
   status: CaseStatus
+  archivedAt?: string | null
+  archivedBy?: string | null
+  archivedByName?: string | null
+  archiveReason?: string | null
+  archiveIntegritySummary?: {
+    verified_count: number
+    mismatched_count: number
+    unavailable_count: number
+    total_count: number
+    summary_text: string
+    verified_at?: string
+  } | null
   created: string
   updated: string
   assignedInvestigators?: {

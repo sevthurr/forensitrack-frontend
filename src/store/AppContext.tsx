@@ -45,13 +45,30 @@ interface Ctx {
   login: (email: string, password: string) => Promise<{ ok: boolean; error?: string; nextStep?: 'mfa-setup' | 'mfa-verify' | 'dashboard' }>
   completeMfaLogin: (action: 'enroll' | 'verify') => Promise<void>
   logout: () => Promise<void>
-  refreshCases: () => Promise<void>
+  refreshCases: (archiveFilter?: 'active' | 'archived' | 'all') => Promise<boolean>
   refreshUsers: () => Promise<void>
+  refreshEvidence: () => Promise<boolean>
   refreshAudit: () => Promise<void>
+  notifications: {
+    cases: boolean
+    evidence: boolean
+    unreadCases: Record<string, ('overview' | 'evidence' | 'custody' | 'notes')[]>
+    unreadEvidence: string[]
+    unreadCaseEvidence: string[]
+    unreadCustody: string[]
+    unreadNotes: string[]
+  }
+  refreshNotifications: () => Promise<string | undefined>
+  markNotificationRead: (
+    section: 'cases' | 'evidence',
+    entityId?: string,
+    tab?: 'overview' | 'evidence' | 'custody' | 'notes',
+    readUpTo?: string
+  ) => Promise<void>
   refreshEvidenceCustody: (evidenceId: string) => Promise<void>
   refreshEvidenceVerifications: (evidenceId: string) => Promise<void>
   refreshEvidenceRecoveries: (evidenceId: string) => Promise<void>
-  refreshCaseDetails: (caseId: string) => Promise<void>
+  refreshCaseDetails: (caseId: string) => Promise<boolean>
   user: (id: string | null) => User | undefined
   userName: (id: string | null) => string
   canAccessCase: (caseId: string) => boolean
@@ -60,6 +77,12 @@ interface Ctx {
   visibleAudit: AuditEntry[]
   createCase: (c: { case_number?: string; title: string; description: string; investigatorId?: string; investigatorIds?: string[]; status?: CaseStatus }) => Promise<Case>
   updateCase: (id: string, patch: Partial<Case>, detail?: string) => Promise<void>
+  archiveCase: (
+    id: string,
+    reason: 'Investigation Completed' | 'Retained for Future Reference' | 'Administrative Closure' | 'Other',
+    customReason?: string
+  ) => Promise<Case>
+  unarchiveCase: (id: string) => Promise<Case>
   addNote: (caseId: string, content: string) => Promise<void>
   registerEvidence: (i: RegisterInput) => Promise<Evidence>
   verifyEvidence: (evidenceId: string, method: Verification['method'], file?: File) => Promise<Verification>
@@ -105,6 +128,11 @@ function mapCaseItem(item: CaseItem): Case {
     title: item.title,
     description: item.description || '',
     status: item.status as CaseStatus,
+    archivedAt: item.archived_at ?? null,
+    archivedBy: item.archived_by ?? null,
+    archivedByName: item.archived_by_name ?? null,
+    archiveReason: item.archive_reason ?? null,
+    archiveIntegritySummary: item.archive_integrity_summary ?? null,
     investigatorId: invIds[0],
     investigatorIds: invIds,
     assignedInvestigators: assignedList,
@@ -166,6 +194,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [verifications, setVerifications] = useState<Verification[]>([])
   const [recoveries, setRecoveries] = useState<EvidenceRecovery[]>([])
   const [notes, setNotes] = useState<Note[]>([])
+  const evidenceRef = useRef(evidence)
+  evidenceRef.current = evidence
+  const custodyRef = useRef(custody)
+  custodyRef.current = custody
+  const notesRef = useRef(notes)
+  notesRef.current = notes
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [files] = useState<Record<string, File>>({})
   const [me, setMe] = useState<User | null>(null)
@@ -175,6 +209,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [loadingCases, setLoadingCases] = useState(false)
   const [loadingUsers, setLoadingUsers] = useState(false)
   const [loadingEvidence, setLoadingEvidence] = useState(false)
+  const [notifications, setNotifications] = useState<{
+    cases: boolean
+    evidence: boolean
+    unreadCases: Record<string, ('overview' | 'evidence' | 'custody' | 'notes')[]>
+    unreadEvidence: string[]
+    unreadCaseEvidence: string[]
+    unreadCustody: string[]
+    unreadNotes: string[]
+  }>({
+    cases: false,
+    evidence: false,
+    unreadCases: {},
+    unreadEvidence: [],
+    unreadCaseEvidence: [],
+    unreadCustody: [],
+    unreadNotes: [],
+  })
   const [toasts, setToasts] = useState<Toast[]>([])
   const isLoggingIn = useRef(false)
 
@@ -205,15 +256,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const visibleAudit = audit
 
   // Fetch real cases from FastAPI
-  const refreshCases = useCallback(async () => {
+  const refreshCases = useCallback(async (archiveFilter: 'active' | 'archived' | 'all' = 'active'): Promise<boolean> => {
     try {
       setLoadingCases(true)
-      const res = await api.cases.list()
+      const res = await api.cases.list({ archive_filter: archiveFilter })
       const formatted = (res.items || []).map(mapCaseItem)
       setCases(formatted)
+      return true
     } catch (err: any) {
       console.error('Failed to load cases:', err)
       toast(err.detail || 'Failed to retrieve cases from backend', 'error')
+      return false
     } finally {
       setLoadingCases(false)
     }
@@ -245,17 +298,137 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [me])
 
-  const refreshEvidence = useCallback(async () => {
+  const refreshEvidence = useCallback(async (): Promise<boolean> => {
     try {
       setLoadingEvidence(true)
       const res = await api.evidence.list({ limit: 100 })
       setEvidence((res.items || []).map(mapEvidenceItem))
+      return true
     } catch {
       // Keep existing evidence if fetch fails
+      return false
     } finally {
       setLoadingEvidence(false)
     }
   }, [])
+
+  const refreshNotifications = useCallback(async (): Promise<string | undefined> => {
+    if (!me || me.onboardingStatus !== 'completed' || aal !== 'aal2') return undefined
+    try {
+      const res = await api.notifications.getIndicators()
+      setNotifications({
+        cases: Boolean(res.cases),
+        evidence: Boolean(res.evidence),
+        unreadCases: res.unread_cases || {},
+        unreadEvidence: res.unread_evidence || [],
+        unreadCaseEvidence: res.unread_case_evidence || [],
+        unreadCustody: res.unread_custody || [],
+        unreadNotes: res.unread_notes || [],
+      })
+      return res.server_time
+    } catch {
+      // Preserve existing unread state on transient network errors
+      return undefined
+    }
+  }, [me, aal])
+
+  const markNotificationRead = useCallback(async (
+    section: 'cases' | 'evidence',
+    entityId?: string,
+    tab?: 'overview' | 'evidence' | 'custody' | 'notes',
+    readUpTo?: string
+  ) => {
+    if (!me || me.onboardingStatus !== 'completed' || aal !== 'aal2') return
+
+    // Optimistically clear the relevant indicator immediately for instantaneous UI feedback
+    setNotifications((prev) => {
+      if (!entityId) {
+        return section === 'cases'
+          ? { ...prev, cases: false }
+          : { ...prev, evidence: false }
+      }
+      if (section === 'cases') {
+        const subTab = tab || 'overview'
+        const currentTabs = prev.unreadCases[entityId] || []
+        const nextTabs = currentTabs.filter((t) => t !== subTab)
+        const nextUnreadCases = { ...prev.unreadCases }
+        if (nextTabs.length > 0) {
+          nextUnreadCases[entityId] = nextTabs
+        } else {
+          delete nextUnreadCases[entityId]
+        }
+        const caseNoteIds = subTab === 'notes'
+          ? new Set(notesRef.current.filter((n) => n.caseId === entityId).map((n) => n.id))
+          : null
+        const caseEvIds = subTab === 'evidence'
+          ? new Set(evidenceRef.current.filter((e) => e.caseId === entityId).map((e) => e.id))
+          : null
+        const caseCustodyIds = subTab === 'custody'
+          ? new Set(custodyRef.current.filter((r) => evidenceRef.current.some((e) => e.id === r.evidenceId && e.caseId === entityId)).map((r) => r.id))
+          : null
+        return {
+          ...prev,
+          cases: Object.keys(nextUnreadCases).length > 0 ? prev.cases : false,
+          unreadCases: nextUnreadCases,
+          unreadNotes: caseNoteIds ? prev.unreadNotes.filter((id) => !caseNoteIds.has(id)) : prev.unreadNotes,
+          unreadCaseEvidence: caseEvIds ? prev.unreadCaseEvidence.filter((id) => !caseEvIds.has(id)) : prev.unreadCaseEvidence,
+          unreadCustody: caseCustodyIds ? prev.unreadCustody.filter((id) => !caseCustodyIds.has(id)) : prev.unreadCustody,
+        }
+      }
+      // section === 'evidence' with entityId
+      const nextUnreadEvidence = prev.unreadEvidence.filter((id) => id !== entityId)
+      const nextUnreadCaseEvidence = prev.unreadCaseEvidence.filter((id) => id !== entityId)
+      const evObj = evidenceRef.current.find((e) => e.id === entityId)
+      let nextUnreadCases = prev.unreadCases
+      if (evObj) {
+        const caseEvRemaining = evidenceRef.current.some(
+          (e) => e.caseId === evObj.caseId && nextUnreadCaseEvidence.includes(e.id),
+        )
+        const evCustodyIds = new Set(custodyRef.current.filter((r) => r.evidenceId === entityId).map((r) => r.id))
+        const nextUnreadCustody = prev.unreadCustody.filter((id) => !evCustodyIds.has(id))
+        const caseCustodyRemaining = custodyRef.current.some(
+          (r) =>
+            evidenceRef.current.some((e) => e.id === r.evidenceId && e.caseId === evObj.caseId) &&
+            nextUnreadCustody.includes(r.id),
+        )
+        const existingTabs = prev.unreadCases[evObj.caseId] || []
+        const filteredTabs = existingTabs.filter((t) => {
+          if (t === 'evidence' && !caseEvRemaining) return false
+          if (t === 'custody' && !caseCustodyRemaining) return false
+          return true
+        })
+        nextUnreadCases = { ...prev.unreadCases }
+        if (filteredTabs.length > 0) {
+          nextUnreadCases[evObj.caseId] = filteredTabs
+        } else {
+          delete nextUnreadCases[evObj.caseId]
+        }
+        return {
+          ...prev,
+          cases: Object.keys(nextUnreadCases).length > 0 ? prev.cases : false,
+          evidence: nextUnreadEvidence.length > 0 ? prev.evidence : false,
+          unreadCases: nextUnreadCases,
+          unreadEvidence: nextUnreadEvidence,
+          unreadCaseEvidence: nextUnreadCaseEvidence,
+          unreadCustody: nextUnreadCustody,
+        }
+      }
+      return {
+        ...prev,
+        evidence: nextUnreadEvidence.length > 0 ? prev.evidence : false,
+        unreadEvidence: nextUnreadEvidence,
+        unreadCaseEvidence: nextUnreadCaseEvidence,
+      }
+    })
+
+    try {
+      await api.notifications.markRead(section, entityId, tab, readUpTo)
+      await refreshNotifications()
+    } catch {
+      // Reconcile from server on failure
+      await refreshNotifications()
+    }
+  }, [me, aal, refreshNotifications])
 
   const refreshAudit = useCallback(async () => {
     if (!me) return
@@ -284,12 +457,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [me])
 
-  const refreshCaseDetails = useCallback(async (caseId: string) => {
+  const refreshCaseDetails = useCallback(async (caseId: string): Promise<boolean> => {
     try {
-      const [caseNotes, caseCustody] = await Promise.all([
+      const [fetchedCase, caseNotes, caseCustody] = await Promise.all([
+        api.cases.get(caseId).catch(() => null),
         api.cases.getNotes(caseId).catch(() => null),
         api.custody.getCaseCustody(caseId).catch(() => null),
       ])
+      if (fetchedCase) {
+        const mappedCase = mapCaseItem(fetchedCase)
+        setCases((prev) => {
+          const idx = prev.findIndex((x) => x.id === mappedCase.id)
+          if (idx === -1) return [...prev, mappedCase]
+          const next = [...prev]
+          next[idx] = mappedCase
+          return next
+        })
+      }
       if (caseNotes) {
         const mappedNotes: Note[] = caseNotes.map((n) => ({
           id: n.id,
@@ -326,8 +510,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ...mappedCustody,
         ])
       }
+      return Boolean(fetchedCase)
     } catch {
-      // Keep existing state on error
+      return false
     }
   }, [])
 
@@ -430,8 +615,38 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshUsers()
       refreshEvidence()
       refreshAudit()
+      refreshNotifications()
     }
-  }, [me, aal, refreshCases, refreshUsers, refreshEvidence, refreshAudit])
+  }, [me, aal, refreshCases, refreshUsers, refreshEvidence, refreshAudit, refreshNotifications])
+
+  // Refresh unread indicators on window focus, tab visibility, and every 15s while visible
+  useEffect(() => {
+    if (!me || me.onboardingStatus !== 'completed' || aal !== 'aal2') return
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshNotifications()
+      }
+    }
+
+    const handleFocus = () => {
+      void refreshNotifications()
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    window.addEventListener('focus', handleFocus)
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshNotifications()
+      }
+    }, 15_000)
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      window.removeEventListener('focus', handleFocus)
+      window.clearInterval(intervalId)
+    }
+  }, [me, aal, refreshNotifications])
 
   const login = async (
     email: string,
@@ -527,16 +742,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setHasVerifiedMfa(false)
     setCases([])
     setUsers([])
+    setNotifications({
+      cases: false,
+      evidence: false,
+      unreadCases: {},
+      unreadEvidence: [],
+      unreadCaseEvidence: [],
+      unreadCustody: [],
+      unreadNotes: [],
+    })
   }
 
   const createCase = async (c: { case_number?: string; title: string; description: string; investigatorId?: string; investigatorIds?: string[]; status?: CaseStatus }): Promise<Case> => {
-    const maxCaseNum = cases.reduce((max, item) => {
-      const match = (item.caseNumber || '').match(/^CASE-(\d+)$/i)
-      return match ? Math.max(max, parseInt(match[1], 10)) : max
-    }, 0)
-    const caseNumber = c.case_number || `CASE-${String(maxCaseNum + 1).padStart(3, '0')}`
     const created = await api.cases.create({
-      case_number: caseNumber,
+      case_number: c.case_number?.trim() || undefined,
       title: c.title,
       description: c.description,
     })
@@ -607,6 +826,41 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     await refreshCases()
     await refreshAudit()
+  }
+
+  const archiveCase = async (
+    id: string,
+    reason: 'Investigation Completed' | 'Retained for Future Reference' | 'Administrative Closure' | 'Other',
+    customReason?: string
+  ): Promise<Case> => {
+    const updated = await api.cases.archive(id, {
+      reason,
+      custom_reason: reason === 'Other' ? customReason : undefined,
+    })
+    const mapped = mapCaseItem(updated)
+    setCases((prev) => {
+      const idx = prev.findIndex((x) => x.id === mapped.id)
+      if (idx === -1) return [...prev, mapped]
+      const next = [...prev]
+      next[idx] = mapped
+      return next
+    })
+    await refreshAudit()
+    return mapped
+  }
+
+  const unarchiveCase = async (id: string): Promise<Case> => {
+    const updated = await api.cases.unarchive(id)
+    const mapped = mapCaseItem(updated)
+    setCases((prev) => {
+      const idx = prev.findIndex((x) => x.id === mapped.id)
+      if (idx === -1) return [...prev, mapped]
+      const next = [...prev]
+      next[idx] = mapped
+      return next
+    })
+    await refreshAudit()
+    return mapped
   }
 
   const addNote = async (caseId: string, content: string): Promise<void> => {
@@ -924,7 +1178,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     logout,
     refreshCases,
     refreshUsers,
+    refreshEvidence,
     refreshAudit,
+    notifications,
+    refreshNotifications,
+    markNotificationRead,
     refreshEvidenceCustody,
     refreshEvidenceVerifications,
     refreshEvidenceRecoveries,
@@ -937,6 +1195,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     visibleAudit,
     createCase,
     updateCase,
+    archiveCase,
+    unarchiveCase,
     addNote,
     registerEvidence,
     verifyEvidence,
